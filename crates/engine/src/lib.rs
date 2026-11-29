@@ -28,7 +28,7 @@ mod cmds_modify;
 mod origin_tests;
 #[cfg(test)]
 mod pivot_tests;
-mod cmds_motion;
+pub mod cmds_motion;
 mod cmds_retime;
 mod cmds_hints;
 mod cmds_layer;
@@ -101,7 +101,7 @@ pub use anicraft_render as render;
 pub use anicraft_svg as svg;
 /// Whether a path is an Animate document (`.fla`, `.xfl`, or an XFL folder) that `file.open`
 /// imports.
-pub use cmds_file::is_animate;
+pub use cmds_file::{Import, import_package, is_animate};
 pub use cmds_modify::{Item as SelectedItem, transform_origins};
 
 #[derive(Debug, thiserror::Error)]
@@ -414,6 +414,10 @@ pub struct Session {
     pub state: StateId,
     saved_state: Option<StateId>,
     pub path: Option<PathBuf>,
+    /// The Animate file (`.fla`, `.xfl` or XFL folder) this untitled document was imported from
+    /// (ADR 0009). It names the document until it is saved, but is never written to: `path`
+    /// stays `None`, so Save asks for a new `.anicraft` name.
+    pub imported: Option<cmds_file::Import>,
     pub style: ToolStyle,
     /// Whether the rulers, grid and guides show and snap (ADR 0076): the editor's, not the
     /// document's.
@@ -542,6 +546,7 @@ pub struct Floating {
 /// at once (the parts must be elements to be selected) and records no undo step. It is taken
 /// back as soon as the selection lets go of its pieces with nothing else changed; the first edit
 /// that uses it records one step from before the cut.
+#[derive(Clone)]
 struct Provisional {
     /// Before the cut.
     before: history::Snapshot,
@@ -583,6 +588,7 @@ impl Session {
             state,
             saved_state: Some(state),
             path: None,
+            imported: None,
             style: ToolStyle::default(),
             aids: ViewAids::default(),
             text_style: cmds_text::TextStyle::default(),
@@ -774,7 +780,15 @@ impl Session {
             return Err(EngineError::NeedsConfirmation(format!("{} {} (pass \"confirm\": true to proceed)", c.title, c.message)));
         }
         self.group_allows(&spec)?;
+        // If `settle_cut` heals a live provisional cut before a mutating command (such as a fresh
+        // marquee or lasso), save the entry state so a failing command restores it atomically.
+        let healed_cut = if spec.mutates && self.live_cut().is_some() {
+            Some((self.snapshot(spec.label), self.provisional.clone(), self.saved_state, self.rec.clone(), self.revision))
+        } else {
+            None
+        };
         self.settle_cut(id, params);
+        let healed_cut = healed_cut.filter(|_| self.provisional.is_none());
         if !spec.mutates {
             let r = (spec.run)(self, params);
             self.settle_cut(id, params);
@@ -845,8 +859,16 @@ impl Session {
                 Ok(v)
             }
             Err(e) => {
-                // Back to the cut, which stays provisional, or to before the command.
-                self.restore(rollback.unwrap_or(before));
+                if let Some((snap, provisional, saved_state, rec, revision)) = healed_cut {
+                    self.restore(snap);
+                    self.provisional = provisional;
+                    self.saved_state = saved_state;
+                    self.rec = rec;
+                    self.revision = revision;
+                } else {
+                    // Back to the cut, which stays provisional, or to before the command.
+                    self.restore(rollback.unwrap_or(before));
+                }
                 Err(e)
             }
         }
@@ -944,7 +966,7 @@ impl Session {
         }
         let Some(p) = self.live_cut() else { return };
         let held = self.selection.ids().any(|s| p.inside.contains(&s));
-        let fresh_marquee = id == "raw.select_rect" && params.get("add").and_then(Value::as_bool) != Some(true);
+        let fresh_marquee = matches!(id, "raw.select_rect" | "raw.select_area") && params.get("add").and_then(Value::as_bool) != Some(true);
         if !held || fresh_marquee || id.starts_with("file.") || id == "edit.undo" || id == "edit.redo" {
             self.heal_cut();
         }
@@ -1101,6 +1123,10 @@ impl Session {
 
     /// Moves through history until `undo_len()` equals `target` (for a History panel click).
     pub fn travel_to(&mut self, target: usize) -> Result<Value> {
+        // An open gesture (a slider still held) becomes its step first: closing it inside the
+        // first redo would drop the steps this was about to redo, and that redo then failed
+        // with "nothing to redo" after the check that there was one.
+        self.end_gesture();
         let mut moved = 0usize;
         while self.history.undo_len() > target && self.history.can_undo() {
             self.undo()?;
@@ -1349,6 +1375,10 @@ impl Session {
             "sounds": sounds,
             "revision": self.revision,
             "dirty": self.is_dirty(),
+            // The Animate file an untitled document came from, and the name Save suggests for
+            // it (ADR 0009).
+            "imported": self.imported.as_ref().map(|i| i.source.display().to_string()),
+            "save_as": self.imported.as_ref().map(|i| i.save_as.display().to_string()),
             "history": {"undo": self.history.undo_len(), "redo": self.history.redo_len(), "bytes": self.history.bytes(), "evicted": self.history.evicted},
             "state": self.state,
         }))

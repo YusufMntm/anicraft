@@ -82,6 +82,18 @@ const REPORTS: &[(&str, &[(&str, usize)])] = &[
     ("text", &[("text fields (no fonts on this computer)", 4)]),
     ("textfields", &[("text fields (no fonts on this computer)", 4)]),
     ("tweens", &[("motion tweens (kept as keyframes)", 1), ("tween spins (turned the shortest way)", 1)]),
+    // ADR 0133: nothing of an outline is dropped without a line here.
+    (
+        "unknowns",
+        &[
+            ("fills in a style their shape doesn't have (left out)", 1),
+            ("fills of a kind AniCraft doesn't know (left out)", 1),
+            ("fills with a gap in their outline (closed straight across)", 1),
+            ("outline parts AniCraft couldn't read (left out)", 1),
+            ("strokes in a style their shape doesn't have (left out)", 1),
+            ("strokes of a kind AniCraft doesn't know (drawn solid)", 1),
+        ],
+    ),
     ("video", &[("instances of videos AniCraft can't play", 1), ("videos (first frame kept as a still)", 1), ("videos AniCraft can't play", 2)]),
 ];
 
@@ -248,7 +260,7 @@ fn colour_effects_come_across_in_every_style() {
 fn tweens_keep_their_kinds_eases_and_hints() {
     let (doc, _) = import("tweens");
     let t = |l: usize| doc.timeline(0).layers[l].keyframes[0].tween.clone().expect("a tween");
-    assert_eq!((t(0).kind, t(0).easing), (TweenKind::Classic, Easing::Classic(-100.0)));
+    assert_eq!((t(0).kind, t(0).easing), (TweenKind::Classic, Easing::Classic(100.0)));
     assert_eq!(t(1).easing, Easing::CubicBezier(0.7, 0.0, 0.3, 1.0), "a one-segment custom ease is a cubic Bézier");
     // Per-property custom eases (ADR 0081): position's of three segments, exactly, overshooting
     // and settling; scale's of one; the rest linear.
@@ -265,7 +277,7 @@ fn tweens_keep_their_kinds_eases_and_hints() {
     let el = anicraft_doc::evaluate_layer_elements(&doc.timeline(0).layers[5], 6).unwrap().1[0].clone();
     let m = el.transform.decompose();
     assert!(m.tx > 180.0 && (m.sx - (1.0 + 0.5 * Easing::CubicBezier(0.8, 0.0, 0.9, 0.5).apply(0.5))).abs() < 1e-3, "{m:?}");
-    assert_eq!((t(3).kind, t(3).easing), (TweenKind::Shape, Easing::Classic(50.0)));
+    assert_eq!((t(3).kind, t(3).easing), (TweenKind::Shape, Easing::Classic(-50.0)));
     let hints = &doc.timeline(0).layers[3].keyframes[0].hints;
     assert_eq!(hints.len(), 1);
     assert!(hints[0].start.distance(anicraft_geom::Vec2::new(20.0, 120.0)) < 0.01 && hints[0].end.distance(anicraft_geom::Vec2::new(270.0, 115.0)) < 0.01, "{hints:?}");
