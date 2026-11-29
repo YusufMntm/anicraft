@@ -1089,7 +1089,8 @@ mod tests {
             smooth: true,
             warp: None,
             merge: true,
-            joins: false,
+            // As `evaluate` marks consecutive shapes of one merged drawing.
+            joins: true,
         }
     }
 

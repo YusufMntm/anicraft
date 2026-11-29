@@ -24,6 +24,11 @@ use std::sync::Arc;
 /// 50,000-shape benchmark ceiling while remaining far above typical scenes.
 pub const MAX_JOIN_EDGES: usize = 50_000;
 
+/// Path commands the endpoint grids of one frame may read, per edge of [`MAX_JOIN_EDGES`]: every
+/// raw stroke in a joining scope goes into its grid (blockers too), so a huge blocking path must
+/// not cost more than the joins it can stop.
+const MAX_GRID_STEPS_PER_EDGE: usize = 4;
+
 /// A joined outline recorded once for a group of contiguous opaque raw stroke runs of one style.
 ///
 /// Renderers and exporters draw `path` in place of `items[at]` (keeping that item's transform,
@@ -90,6 +95,9 @@ struct StrokeRecord<'a, S> {
     transform: Affine,
     /// `Some(key)` when eligible to join; `None` when it only blocks corners in `scope`.
     joinable: Option<StyleKey>,
+    /// Follows the record before it in the same merged drawing. A run never crosses into another
+    /// drawing (a group's raw shapes are a drawing of their own, ADR 0073), even on one layer.
+    continues: bool,
 }
 
 /// Disjoint-set union find over `0..n` (for grouping multi-subpath items cleanly).
@@ -152,7 +160,7 @@ fn plan_stroke_joins<S: Eq + Hash + Copy>(records: &[Option<StrokeRecord<'_, S>>
         let start = i;
         i += 1;
         while let Some(next) = records.get(i).and_then(Option::as_ref) {
-            if next.scope == first.scope && next.joinable == Some(key) {
+            if next.continues && next.scope == first.scope && next.joinable == Some(key) {
                 i += 1;
             } else {
                 break;
@@ -170,10 +178,31 @@ fn plan_stroke_joins<S: Eq + Hash + Copy>(records: &[Option<StrokeRecord<'_, S>>
     // Pass 2: build one stage-space endpoint grid per active scope from EVERY raw stroke in that
     // scope (joinable or blocking, even across intervening fills or different styles) so 3-way
     // junctions stay unjoined.
-    let tol = anicraft_geom::planar::SNAP;
-    let mut grids: HashMap<S, EndpointGrid> = HashMap::with_capacity(active_scopes.len());
+    // A grid costs one step per path command of the strokes in its scope, and the grids of one
+    // frame share `MAX_GRID_STEPS_PER_EDGE * max_edges` steps. A scope whose whole grid does not
+    // fit gets none and its runs stay unjoined: a partial grid could miss a junction's third end.
+    let mut cost: HashMap<S, usize> = HashMap::with_capacity(active_scopes.len());
     for rec in records.iter().flatten() {
         if active_scopes.contains(&rec.scope) {
+            let c = cost.entry(rec.scope).or_default();
+            *c = c.saturating_add(rec.path.cmds.len());
+        }
+    }
+    let mut steps_left = max_edges.saturating_mul(MAX_GRID_STEPS_PER_EDGE);
+    let mut admitted: HashSet<S> = HashSet::with_capacity(active_scopes.len());
+    for (scope, _) in &runs {
+        if active_scopes.remove(scope) {
+            let c = cost.get(scope).copied().unwrap_or(0);
+            if c <= steps_left {
+                steps_left -= c;
+                admitted.insert(*scope);
+            }
+        }
+    }
+    let tol = anicraft_geom::planar::SNAP;
+    let mut grids: HashMap<S, EndpointGrid> = HashMap::with_capacity(admitted.len());
+    for rec in records.iter().flatten() {
+        if admitted.contains(&rec.scope) {
             grids.entry(rec.scope).or_insert_with(|| EndpointGrid::new(tol)).push_open_ends(rec.path, &rec.transform);
         }
     }
@@ -292,7 +321,7 @@ fn display_record(it: &DisplayItem) -> Option<StrokeRecord<'_, DisplayScope>> {
     } else {
         None
     };
-    Some(StrokeRecord { scope: (it.layer, it.clip, it.masks, it.group), path: &it.path, transform: it.transform, joinable })
+    Some(StrokeRecord { scope: (it.layer, it.clip, it.masks, it.group), path: &it.path, transform: it.transform, joinable, continues: it.joins })
 }
 
 /// Computes and records raw stroke corner joins on `dl` once (using [`MAX_JOIN_EDGES`]).
@@ -327,7 +356,7 @@ fn element_record(el: &Element, eligible: bool) -> Option<StrokeRecord<'_, u8>> 
     } else {
         None
     };
-    Some(StrokeRecord { scope: 0, path: &s.path, transform: el.transform, joinable })
+    Some(StrokeRecord { scope: 0, path: &s.path, transform: el.transform, joinable, continues: true })
 }
 
 /// Plans raw stroke corner joins over one layer's or group's elements. Elements for which

@@ -1849,3 +1849,35 @@ fn raw_two_line_corner_exports_as_one_joined_html_shape() {
     let semi_items = ms.json["contents"][0]["l"][0]["e"].as_array().unwrap();
     assert_eq!(semi_items.len(), 2, "semi-transparent corner stays separate in HTML data");
 }
+
+#[test]
+fn a_group_of_raw_lines_on_a_mask_layer_exports_unjoined() {
+    use anicraft_doc::{Cap, LayerKind, Stroke, StrokeStyle};
+    let line = |id: u64, a: Vec2, b: Vec2| {
+        let st = Stroke::new(Rgba::BLACK, 10.0).with_style(StrokeStyle { cap: Cap::Butt, join: Join::Miter, ..Default::default() });
+        Arc::new(Element {
+            id: ElementId(id),
+            name: String::new(),
+            transform: Affine::IDENTITY,
+            color: Default::default(),
+            kind: ElementKind::Shape(Shape { path: Arc::new(Path::line(a, b)), fill: None, stroke: Some(st), fill_rule: FillRule::NonZero, merge: true, warp: None }),
+        })
+    };
+    let group = |kind: LayerKind| {
+        let mut doc = Document::default();
+        let layer = Arc::make_mut(&mut doc.timeline_mut(0).layers[0]);
+        layer.kind = kind;
+        let members = vec![line(1, Vec2::new(20.0, 20.0), Vec2::new(100.0, 20.0)), line(2, Vec2::new(100.0, 20.0), Vec2::new(100.0, 100.0))];
+        layer.keyframe_mut(0).unwrap().elements = vec![Arc::new(Element {
+            id: ElementId(3),
+            name: String::new(),
+            transform: Affine::IDENTITY,
+            color: Default::default(),
+            kind: ElementKind::group(anicraft_doc::LayerId(77), members),
+        })];
+        let m = movie(&doc, &HtmlOptions::default());
+        m.json["contents"][0]["l"][0]["e"].as_array().map_or(0, Vec::len)
+    };
+    assert_eq!(group(LayerKind::Normal), 1, "a group's corner joins on a normal layer");
+    assert_eq!(group(LayerKind::Mask), 2, "mask artwork stays unjoined, as on the stage");
+}

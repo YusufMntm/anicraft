@@ -1263,3 +1263,54 @@ fn raw_stroke_join_skips_semi_transparent_and_three_way_corners() {
     push(layer0(&mut three), 0, raw_line_el(3, Vec2::new(50.0, 0.0), Vec2::new(100.0, 0.0), Rgba::BLACK, 8.0));
     assert!(evaluate(&three, 0).stroke_joins.is_empty(), "3-way junction must not join");
 }
+
+#[test]
+fn raw_stroke_join_keeps_a_groups_lines_apart_from_the_layers() {
+    // A layer's raw line and a group's raw line meet at a corner, side by side in the display
+    // list: two drawings, so they stay apart. The group's own two lines still join.
+    let group = |id: u64, els: Vec<Element>| Element {
+        id: ElementId(id),
+        name: String::new(),
+        transform: Affine::IDENTITY,
+        color: ColorEffect::default(),
+        kind: ElementKind::group(LayerId(77), els.into_iter().map(Arc::new).collect()),
+    };
+    let mut d = Document::default();
+    push(layer0(&mut d), 0, raw_line_el(1, Vec2::new(0.0, 0.0), Vec2::new(50.0, 0.0), Rgba::BLACK, 8.0));
+    push(layer0(&mut d), 0, group(2, vec![raw_line_el(3, Vec2::new(50.0, 0.0), Vec2::new(50.0, 50.0), Rgba::BLACK, 8.0)]));
+    let dl = evaluate(&d, 0);
+    assert_eq!(dl.items.len(), 2);
+    assert!(dl.stroke_joins.is_empty(), "a layer's line and a group's line are separate drawings");
+
+    let mut d = Document::default();
+    let corner = vec![raw_line_el(3, Vec2::new(0.0, 0.0), Vec2::new(50.0, 0.0), Rgba::BLACK, 8.0), raw_line_el(4, Vec2::new(50.0, 0.0), Vec2::new(50.0, 50.0), Rgba::BLACK, 8.0)];
+    push(layer0(&mut d), 0, group(2, corner));
+    assert_eq!(evaluate(&d, 0).stroke_joins.len(), 1, "one group's lines join each other");
+}
+
+#[test]
+fn raw_stroke_join_leaves_a_corner_unjoined_when_its_blockers_are_too_big_to_index() {
+    // Two lines meeting at a corner, and a raw stroke of another colour in the same drawing made
+    // of many short dashes far away: with a small edge cap the dashes cost more grid steps than
+    // the frame allows, so nothing is joined (rather than planning with a partial grid).
+    let dashes = |n: usize| {
+        let svg: String = (0..n).map(|i| format!("M{} 200 L{} 200 ", i * 4, i * 4 + 2)).collect();
+        let mut el = raw_line_el(9, Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Rgba::new(1.0, 0.0, 0.0, 1.0), 2.0);
+        if let ElementKind::Shape(s) = &mut el.kind {
+            s.path = Arc::new(Path::from_svg(&svg).unwrap());
+        }
+        el
+    };
+    let corner = |blocker: Element| {
+        let mut d = Document::default();
+        push(layer0(&mut d), 0, raw_line_el(1, Vec2::new(0.0, 0.0), Vec2::new(50.0, 0.0), Rgba::BLACK, 8.0));
+        push(layer0(&mut d), 0, raw_line_el(2, Vec2::new(50.0, 0.0), Vec2::new(50.0, 50.0), Rgba::BLACK, 8.0));
+        push(layer0(&mut d), 0, blocker);
+        let mut dl = evaluate(&d, 0);
+        dl.stroke_joins.clear();
+        crate::record_display_joins_with_cap(&mut dl, 10);
+        dl.stroke_joins.len()
+    };
+    assert_eq!(corner(dashes(2)), 1, "a small blocker leaves the corner joined");
+    assert_eq!(corner(dashes(1_000)), 0, "a blocker past the grid budget leaves the corner unjoined");
+}

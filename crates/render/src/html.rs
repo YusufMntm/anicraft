@@ -707,11 +707,13 @@ impl<'a> Bake<'a> {
             ElementKind::Camera => {}
             // A group's members, placed and coloured by it, as if they stood on its layer (ADR
             // 0073), their raw strokes chained as the stage chains them. (A translucent group's
-            // members fade one by one here.)
+            // members fade one by one here.) On a mask layer they stay apart, as the stage leaves
+            // mask artwork unjoined.
             ElementKind::Group { .. } => {
                 let group = Arc::new(el.clone());
                 let members = anicraft_doc::expand_groups(std::slice::from_ref(&group));
-                for m in anicraft_doc::join_raw_stroke_elements(&members).iter() {
+                let joined = if layer.kind == LayerKind::Mask { std::borrow::Cow::Borrowed(&members[..]) } else { anicraft_doc::join_raw_stroke_elements(&members) };
+                for m in joined.iter() {
                     self.element(m, layer, f, start, out);
                 }
             }
