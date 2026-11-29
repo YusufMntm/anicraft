@@ -152,6 +152,10 @@ pub struct DisplayList {
     /// from this list: whoever shows or exports it says so instead of passing it off as the
     /// whole frame (ADR 0128).
     pub left_out: bool,
+    /// Pre-computed corner joins for contiguous opaque raw stroke runs of one style (ADR 0031,
+    /// ADR 0046, ADR 0136, #589), built once when the frame is evaluated. `items` stays unchanged
+    /// so ids, links and hit testing keep every raw run.
+    pub stroke_joins: Vec<crate::StrokeJoin>,
 }
 
 /// A group that fades as one (see [`DisplayList::groups`]).
@@ -226,8 +230,15 @@ impl DisplayList {
         }
         self.groups.extend(other.groups.into_iter().map(|g| Group { parent: gshift(g.parent), alpha: g.alpha, blend: g.blend, filters: g.filters, clip: shift(g.clip) }));
         self.left_out |= other.left_out;
-        let ibase = self.items.len() as u32;
-        self.links.extend(other.links.into_iter().map(|(i, u)| (i + ibase, u)));
+        let ibase = self.items.len();
+        self.links.extend(other.links.into_iter().map(|(i, u)| (i + ibase as u32, u)));
+        self.stroke_joins.extend(other.stroke_joins.into_iter().map(|mut j| {
+            j.at += ibase;
+            for r in &mut j.replaces {
+                *r += ibase;
+            }
+            j
+        }));
         self.items.extend(other.items.into_iter().map(|mut i| {
             i.clip = shift(i.clip);
             i.masks = shift(i.masks);
@@ -235,6 +246,16 @@ impl DisplayList {
             i
         }));
     }
+}
+
+/// Common funnel for the public evaluate entry points: evaluates `tl`, records whether the work
+/// allowance ran out, and computes raw stroke corner joins once for the frame.
+fn finish_eval(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, play: Option<&Play<'_>>) -> DisplayList {
+    let mut out = DisplayList::default();
+    eval_timeline(doc, tl, frame, cx, &mut out, play);
+    out.left_out = cx.work.ran_out();
+    crate::stroke_join::record_display_joins(&mut out);
+    out
 }
 
 /// Evaluates movie frame `frame` (0-based): the scenes play one after the other, each seen
@@ -247,22 +268,16 @@ pub fn evaluate(doc: &Document, frame: u32) -> DisplayList {
 /// Evaluates scene `scene`'s timeline at its own `frame` in stage space, the camera not
 /// applied: what the stage shows while editing (and what picking and bounds use).
 pub fn evaluate_scene(doc: &Document, scene: usize, frame: u32) -> DisplayList {
-    let mut out = DisplayList::default();
     let work = Work::new(MAX_EVAL_ELEMENTS);
-    eval_timeline(doc, doc.timeline(scene), frame, &Ctx::top(Affine::IDENTITY, &work), &mut out, None);
-    out.left_out = work.ran_out();
-    out
+    finish_eval(doc, doc.timeline(scene), frame, &Ctx::top(Affine::IDENTITY, &work), None)
 }
 
 /// A symbol's timeline at its own `frame`, in the symbol's space, as the stage edits it while the
 /// symbol is open for editing (ADR 0045): what picking and bounds use then. Its layers are the
 /// top-level ones, as a scene's are in [`evaluate_scene`].
 pub fn evaluate_timeline(doc: &Document, tl: &Timeline, frame: u32) -> DisplayList {
-    let mut out = DisplayList::default();
     let work = Work::new(MAX_EVAL_ELEMENTS);
-    eval_timeline(doc, tl, frame, &Ctx::top(Affine::IDENTITY, &work), &mut out, None);
-    out.left_out = work.ran_out();
-    out
+    finish_eval(doc, tl, frame, &Ctx::top(Affine::IDENTITY, &work), None)
 }
 
 /// [`evaluate_timeline`] placed by `xf` (symbol space to stage space): what an instance of the
@@ -270,11 +285,8 @@ pub fn evaluate_timeline(doc: &Document, tl: &Timeline, frame: u32) -> DisplayLi
 /// still says which of them it is on. The stage draws a symbol open in place this way when onion
 /// skin or Edit Multiple Frames composes its frames (ADR 0051).
 pub fn evaluate_timeline_at(doc: &Document, tl: &Timeline, frame: u32, xf: Affine) -> DisplayList {
-    let mut out = DisplayList::default();
     let work = Work::new(MAX_EVAL_ELEMENTS);
-    eval_timeline(doc, tl, frame, &Ctx::top(xf, &work), &mut out, None);
-    out.left_out = work.ran_out();
-    out
+    finish_eval(doc, tl, frame, &Ctx::top(xf, &work), None)
 }
 
 /// Scene `scene` at its own `frame` as the movie shows it: through the scene's camera, each
@@ -282,24 +294,18 @@ pub fn evaluate_timeline_at(doc: &Document, tl: &Timeline, frame: u32, xf: Affin
 /// this is [`evaluate_scene`].
 pub fn evaluate_scene_camera(doc: &Document, scene: usize, frame: u32) -> DisplayList {
     let tl = doc.timeline(scene);
-    let mut out = DisplayList::default();
     let work = Work::new(MAX_EVAL_ELEMENTS);
-    eval_timeline(doc, tl, frame, &Ctx::through(tl.camera_at(frame, &doc.stage), &work), &mut out, None);
-    out.left_out = work.ran_out();
-    out
+    finish_eval(doc, tl, frame, &Ctx::through(tl.camera_at(frame, &doc.stage), &work), None)
 }
 
 /// What the player shows (ADR 0024): the scene and frame its main timeline is on, each movie
 /// clip at its own playhead, buttons in their pointer state, and properties scripts set, seen
 /// through the scene's camera.
 pub fn evaluate_player(doc: &Document, state: &PlayerState) -> DisplayList {
-    let mut out = DisplayList::default();
     let work = Work::new(MAX_EVAL_ELEMENTS);
     let play = Play { state, path: Vec::new() };
     let tl = doc.timeline(state.scene);
-    eval_timeline(doc, tl, state.root.frame, &Ctx::through(tl.camera_at(state.root.frame, &doc.stage), &work), &mut out, Some(&play));
-    out.left_out = work.ran_out();
-    out
+    finish_eval(doc, tl, state.root.frame, &Ctx::through(tl.camera_at(state.root.frame, &doc.stage), &work), Some(&play))
 }
 
 /// A symbol's timeline at `frame`, drawn at `xf` (stage space): a button's hit area, or a movie
