@@ -1008,10 +1008,8 @@ fn decompose_transforms(frames: &[(u32, Sample)], check_stroke: bool) -> Option<
             .min_by_key(|(d, _)| *d)
             .map_or((0.0, 0.0), |(_, v)| v)
     };
-    let mut out: Vec<Tr> = Vec::with_capacity(frames.len());
-    let mut prev_r: Option<f64> = None;
-    for (i, (_, s)) in frames.iter().enumerate() {
-        let (rot, shear) = raw.get(i).copied().flatten().unwrap_or_else(|| near(i));
+    // One frame written with rotation `rot` and shear `shear`, if that gives its matrix back.
+    let build = |s: &Sample, (rot, shear): (f64, f64), prev_r: Option<f64>| -> Option<Tr> {
         let [a, b, c, d, e, f] = s.xf.m.map(f64::from);
         let (cr, sr) = (rot.cos(), rot.sin());
         // R(−r) · M = Shear · S: its diagonal holds the scales.
@@ -1022,14 +1020,26 @@ fn decompose_transforms(frames: &[(u32, Sample)], check_stroke: bool) -> Option<
         if let Some(p) = prev_r {
             r += 360.0 * ((p - r) / 360.0).round();
         }
-        prev_r = Some(r);
         let tr = Tr { p: [e, f], r, sk: -shear.atan().to_degrees(), s: [sx * 100.0, sy * 100.0] };
         // The written transform must give the frame's matrix back.
         let m = compose(&tr);
         let scale = a.abs().max(b.abs()).max(c.abs()).max(d.abs()).max(1.0);
-        if m.iter().zip([a, b, c, d, e, f]).enumerate().any(|(k, (x, y))| (x - y).abs() > if k < 4 { 1e-5 * scale } else { 1e-3 }) {
-            return None;
-        }
+        let exact = !m.iter().zip([a, b, c, d, e, f]).enumerate().any(|(k, (x, y))| (x - y).abs() > if k < 4 { 1e-5 * scale } else { 1e-3 });
+        exact.then_some(tr)
+    };
+    let mut out: Vec<Tr> = Vec::with_capacity(frames.len());
+    let mut prev_r: Option<f64> = None;
+    for (i, (_, s)) in frames.iter().enumerate() {
+        let tr = match raw.get(i).copied().flatten() {
+            Some(rs) => build(s, rs, prev_r),
+            // A flat frame whose first column still has length, if the neighbour's rotation
+            // doesn't fit it, turns that column's way.
+            None => build(s, near(i), prev_r).or_else(|| {
+                let [a, b, ..] = s.xf.m.map(f64::from);
+                (a.hypot(b) > 1e-6).then(|| build(s, (b.atan2(a), 0.0), prev_r)).flatten()
+            }),
+        }?;
+        prev_r = Some(tr.r);
         out.push(tr);
     }
     Some(out)
@@ -1079,8 +1089,20 @@ fn matte_layer(tr: &Track, ind: usize, assets: &mut Assets<'_>, w: &mut Writer<'
 fn image_layer(tr: &Track, ind: usize, ref_id: &str, f: &[(u32, Sample)], w: &mut Writer<'_>) -> Value {
     let first = f.first().map_or(tr.first, |(t, _)| *t);
     let trs = decompose_transforms(f, false).unwrap_or_else(|| {
+        // Frame by frame: only a frame that no transform can write is hidden, and that is reported.
+        let mut prev_r: Option<f64> = None;
         f.iter()
-            .map(|(_, s)| Tr { p: [f64::from(s.xf.m[4]), f64::from(s.xf.m[5])], r: 0.0, sk: 0.0, s: [0.0, 0.0] })
+            .map(|frame| {
+                let mut t = decompose_transforms(std::slice::from_ref(frame), false).and_then(|v| v.first().copied()).unwrap_or_else(|| {
+                    w.flags.insert("bitmaps squashed flat in a way a layer transform cannot write (hidden on those frames)");
+                    Tr { p: [f64::from(frame.1.xf.m[4]), f64::from(frame.1.xf.m[5])], r: prev_r.unwrap_or(0.0), sk: 0.0, s: [0.0, 0.0] }
+                });
+                if let Some(p) = prev_r {
+                    t.r += 360.0 * ((p - t.r) / 360.0).round();
+                }
+                prev_r = Some(t.r);
+                t
+            })
             .collect()
     });
     let col = |g: &dyn Fn(&Tr) -> Vec<f64>| trs.iter().map(g).collect::<Vec<Vec<f64>>>();
@@ -1310,6 +1332,19 @@ mod tests {
 
     fn parse(e: &LottieExport) -> Value {
         serde_json::from_str(&e.json).unwrap()
+    }
+
+    #[test]
+    fn a_flat_frame_beside_a_turned_one_keeps_both_frames() {
+        // Squashed flat along y, then turned a quarter: the neighbour's turn can't write the flat frame.
+        let placed = |m: [f32; 6]| Sample { paths: Vec::new(), xf: Affine { m }, fill: None, stroke: None, bitmap: None, opacity: 1.0, masks: Vec::new(), matte: None };
+        let frames = [(0, placed([1.0, 0.0, 0.0, 0.0, 5.0, 5.0])), (1, placed([0.0, 1.0, -1.0, 0.0, 5.0, 5.0]))];
+        let trs = decompose_transforms(&frames, false).expect("both frames can be written");
+        for ((_, s), t) in frames.iter().zip(&trs) {
+            let m = compose(t);
+            assert!(m.iter().zip(s.xf.m).all(|(x, y)| (x - f64::from(y)).abs() < 1e-6), "{t:?} gives {m:?}, not {:?}", s.xf.m);
+        }
+        assert!(trs[1].s.iter().all(|v| v.abs() > 1.0), "the turned frame stays visible: {:?}", trs[1]);
     }
 
     /// A mask layer (in `mode`) whose artwork is a white-to-clear gradient, over a masked red square.
