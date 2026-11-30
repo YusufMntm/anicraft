@@ -430,9 +430,14 @@ fn placed_bitmap(doc: &Document, item: &DisplayItem, paths: &[Bez]) -> Option<(B
     let verts = [v0, v1, v2, v3];
     let (w, h) = (b.width as f32, b.height as f32);
     let corners = [matrix.apply(Vec2::new(0.0, 0.0)), matrix.apply(Vec2::new(w, 0.0)), matrix.apply(Vec2::new(w, h)), matrix.apply(Vec2::new(0.0, h))];
+    // Deviations are measured on the stage: a sliver too small to see in bitmap pixels can
+    // still be several stage pixels once the item is scaled up.
+    let m = item.transform;
+    let (verts, corners) = (verts.map(|p| m.apply(p)), corners.map(|p| m.apply(p)));
     let edge = (corners[1] - corners[0]).length().max((corners[2] - corners[1]).length()).max(1.0);
     let tol = (1e-3 * edge).clamp(1e-2, 0.25);
-    if bez.i.iter().chain(&bez.o).any(|t| t.length() > tol) {
+    let handles = bez.v.iter().zip(&bez.i).chain(bez.v.iter().zip(&bez.o));
+    if handles.map(|(&v, &t)| m.apply(v + t) - m.apply(v)).any(|t| t.length() > tol) {
         return None;
     }
     let is_rect = (0..4).any(|start| {
@@ -1001,13 +1006,29 @@ fn decompose_transforms(frames: &[(u32, Sample)], check_stroke: bool) -> Option<
             raw.push(None);
         }
     }
-    // A frame squashed flat has no rotation or skew of its own: its neighbour's.
-    let near = |i: usize| -> (f64, f64) {
-        (0..raw.len())
-            .filter_map(|j| raw.get(j).copied().flatten().map(|v| (i.abs_diff(j), v)))
-            .min_by_key(|(d, _)| *d)
-            .map_or((0.0, 0.0), |(_, v)| v)
-    };
+    // A frame squashed flat has no rotation or skew of its own: its nearest neighbour's (the
+    // earlier one on a tie), found in one pass each way so long held tracks stay linear.
+    let mut before: Vec<Option<(usize, (f64, f64))>> = Vec::with_capacity(raw.len());
+    let mut last = None;
+    for (j, v) in raw.iter().enumerate() {
+        if let Some(v) = v {
+            last = Some((j, *v));
+        }
+        before.push(last);
+    }
+    let mut near = vec![(0.0, 0.0); raw.len()];
+    let mut after = None;
+    for (i, v) in raw.iter().enumerate().rev() {
+        if let Some(v) = v {
+            after = Some((i, *v));
+        }
+        near[i] = match (before[i], after) {
+            (Some((j, a)), Some((k, b))) => if i - j <= k - i { a } else { b },
+            (Some((_, a)), None) => a,
+            (None, Some((_, b))) => b,
+            (None, None) => (0.0, 0.0),
+        };
+    }
     // One frame written with rotation `rot` and shear `shear`, if that gives its matrix back.
     let build = |s: &Sample, (rot, shear): (f64, f64), prev_r: Option<f64>| -> Option<Tr> {
         let [a, b, c, d, e, f] = s.xf.m.map(f64::from);
@@ -1034,7 +1055,7 @@ fn decompose_transforms(frames: &[(u32, Sample)], check_stroke: bool) -> Option<
             Some(rs) => build(s, rs, prev_r),
             // A flat frame whose first column still has length, if the neighbour's rotation
             // doesn't fit it, turns that column's way.
-            None => build(s, near(i), prev_r).or_else(|| {
+            None => build(s, near[i], prev_r).or_else(|| {
                 let [a, b, ..] = s.xf.m.map(f64::from);
                 (a.hypot(b) > 1e-6).then(|| build(s, (b.atan2(a), 0.0), prev_r)).flatten()
             }),
@@ -1837,6 +1858,26 @@ mod tests {
             warp: None,
         };
         std::sync::Arc::new(Element { id: ElementId(el_id), name: "logo.png".into(), transform, color, kind: ElementKind::Shape(shape) })
+    }
+
+    #[test]
+    fn a_scaled_up_bitmap_outline_is_compared_on_the_stage() {
+        use anicraft_doc::{ColorEffect, Keyframe};
+        use std::sync::Arc;
+        let ty = |outline_w: f32| {
+            let (bmp, _) = tiny_bitmap(10);
+            let mut doc = Document::default();
+            doc.bitmaps.push(Arc::new(bmp));
+            let mut k0 = Keyframe::new(0, 1);
+            k0.elements = vec![placed_bitmap_el(70, 10, outline_w, 3.0, Affine::scale(1000.0, 1000.0), ColorEffect::Alpha(1.0))];
+            Arc::make_mut(&mut doc.timeline_mut(0).layers[0]).keyframes = vec![Arc::new(k0)];
+            let v = parse(&to_lottie(&doc, "logo", 0, 0, false));
+            v["layers"][0]["ty"].as_u64()
+        };
+        // The exact rectangle is still an image layer at a large scale.
+        assert_eq!(ty(4.0), Some(2));
+        // 0.005 bitmap pixels short is five stage pixels: the cropped fill stays a shape.
+        assert_ne!(ty(3.995), Some(2));
     }
 
     #[test]
