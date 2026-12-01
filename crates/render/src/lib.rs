@@ -1281,6 +1281,8 @@ mod nine_slice_tests;
 #[cfg(test)]
 mod layer_opacity_tests;
 #[cfg(test)]
+mod layer_effects_tests;
+#[cfg(test)]
 mod cut_tests;
 #[cfg(test)]
 mod join_tests;
