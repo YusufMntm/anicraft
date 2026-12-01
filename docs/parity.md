@@ -369,7 +369,7 @@ The **Headless** column at the end of each table says whether `anicraft-cli` and
 | Convert audio to keyframes | **ours** | [ADR 0114](adr/0114-audio-to-keyframes-and-lip-sync.md). |
 | Sound in exports: video, HTML, audio file | **done** | Missing: audio in Lottie (the format has none worth using). |
 | Sound from scripts | **partial** | Timeline sounds play; sound and `stopAllSounds` from scripts are missing (P-031). |
-| Per-sound compression settings for publishing | **partial** | The HTML page embeds sounds as stored; there are no per-sound settings (P-036). |
+| Per-sound compression settings for publishing | **partial** | The HTML page embeds sounds as stored, except WAVs browsers cannot play (ADPCM, surround), which it re-encodes to 16-bit PCM; the document keeps the imported bytes. There are no per-sound settings (P-036). |
 | Choosing the output device | **missing** | The system default is used (P-054). |
 
 ## Video

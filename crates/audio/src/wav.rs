@@ -15,7 +15,8 @@ pub fn encode(rate: u32, channels: u16, samples: &[f32], bits: Bits) -> Vec<u8> 
 }
 
 /// Whether `data` is a standard RIFF WAVE file holding plain mono or stereo PCM or IEEE float
-/// samples (format tags 1 or 3), which browsers play directly without re-encoding.
+/// samples (format tags 1 or 3, directly or as a WAVE_FORMAT_EXTENSIBLE sub-format), which
+/// browsers play directly without re-encoding.
 pub fn is_plain_pcm(data: &[u8]) -> bool {
     if data.get(..4) != Some(b"RIFF") || data.get(8..12) != Some(b"WAVE") {
         return false;
@@ -32,7 +33,12 @@ pub fn is_plain_pcm(data: &[u8]) -> bool {
             let (Some(t), Some(ch)) = (fmt.get(0..2).and_then(|b| b.try_into().ok()), fmt.get(2..4).and_then(|b| b.try_into().ok())) else {
                 return false;
             };
-            return size >= 16 && matches!(u16::from_le_bytes(t), 1 | 3) && matches!(u16::from_le_bytes(ch), 1 | 2);
+            let tag = match u16::from_le_bytes(t) {
+                // WAVE_FORMAT_EXTENSIBLE: the sub-format GUID (at 24) starts with the real tag.
+                0xFFFE if size >= 40 => data.get(body.saturating_add(24)..body.saturating_add(26)).and_then(|b| b.try_into().ok()).map_or(0, u16::from_le_bytes),
+                tag => tag,
+            };
+            return size >= 16 && matches!(tag, 1 | 3) && matches!(u16::from_le_bytes(ch), 1 | 2);
         }
         let Some(next) = body.checked_add(size).and_then(|p| p.checked_add(size & 1)) else {
             return false;
@@ -125,6 +131,11 @@ mod tests {
         }
         let p = decode(&w).unwrap();
         assert_eq!((p.channels, p.samples.clone()), (2, vec![0.5, -0.5]));
+        // Surround is re-encoded for HTML; the same layout in stereo is embedded as stored.
+        assert!(!is_plain_pcm(&w));
+        let ch = w.windows(4).position(|c| c == b"fmt ").unwrap() + 10;
+        w[ch..ch + 2].copy_from_slice(&2u16.to_le_bytes());
+        assert!(is_plain_pcm(&w));
     }
 
     #[test]
