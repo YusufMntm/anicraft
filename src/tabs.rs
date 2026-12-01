@@ -743,7 +743,9 @@ pub fn session_docs(app: &App) -> crate::prefs::SessionDocs {
         if i == app.tabs.active {
             active = Some(paths.len());
         }
-        paths.push(path.clone());
+        // A relative path (a save from the built-in path prompt) would resolve against the next
+        // launch's working directory.
+        paths.push(std::path::absolute(path).unwrap_or_else(|_| path.clone()));
     }
     crate::prefs::SessionDocs { paths, active }.sanitized()
 }
@@ -758,10 +760,12 @@ pub fn remember_session(app: &mut App) {
     if current == app.prefs.last_session {
         return;
     }
-    app.prefs.last_session = current;
+    let previous = std::mem::replace(&mut app.prefs.last_session, current);
     if app.shot.is_none()
         && let Err(e) = app.prefs.save()
     {
+        // Not written: the next change (or quitting) tries again instead of seeing it as saved.
+        app.prefs.last_session = previous;
         app.status_err(tr!("Could not save preferences: {e}", e = e));
     }
 }
