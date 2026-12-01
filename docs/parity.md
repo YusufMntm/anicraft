@@ -132,7 +132,7 @@ The **Headless** column at the end of each table says whether `anicraft-cli` and
 | Hand | **done** | Space with any tool. |
 | Zoom | **done** | |
 | Rotation (turn the stage view) | **missing** | P-029. |
-| Time Scrub | **done** | Drag left or right on the stage to move the playhead (P-029). |
+| Time Scrub | **done** | Drag left or right on the stage to move the playhead. |
 | 3D Rotation and 3D Translation | **missing** | P-044 ([#516](https://github.com/storytold/anicraft/issues/516), [#53](https://github.com/storytold/anicraft/issues/53)). |
 | Object Drawing toggle and Snap to Objects magnet | **done** | |
 | Deco and Spray Brush | **won't do** | Its maker removed them from the reference app. A spray brush is proposed in outside PR [#445](https://github.com/storytold/anicraft/issues/445) (P-047). |
