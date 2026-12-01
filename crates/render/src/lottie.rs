@@ -113,6 +113,20 @@ impl Bez {
         }
     }
 
+    /// Drops a final vertex that repeats the start within `1e-4` (in local space) on a closed
+    /// subpath, moving its in-tangent onto the first vertex.
+    fn collapse_closing(&mut self) {
+        if self.closed && self.v.len() > 1 && self.v.first().zip(self.v.last()).is_some_and(|(a, z)| (*a - *z).length() < 1e-4) {
+            // The closing point repeats the first: its in-tangent belongs to the first.
+            let last_in = self.i.pop().unwrap_or(Vec2::ZERO);
+            self.v.pop();
+            self.o.pop();
+            if let Some(first) = self.i.first_mut() {
+                *first = last_in;
+            }
+        }
+    }
+
     /// Writes every cubic whose handles sit a third and two thirds along its chord as the
     /// straight line it draws (no tangents). A shape tween blends copies of its outlines whose
     /// lines are such cubics while its keyframes hold plain lines; one way of writing both lets
@@ -153,26 +167,17 @@ impl Bez {
     }
 }
 
-/// A path's subpaths as Lottie beziers in its own space, with every cubic's handles as drawn
-/// (quadratics become cubics).
+/// A path's subpaths as Lottie beziers in its own space, with every vertex and cubic handle
+/// kept as drawn (quadratics become cubics).
 fn beziers_as_drawn(path: &Path) -> Vec<Bez> {
     let mut out: Vec<Bez> = Vec::new();
     let mut cur: Option<Bez> = None;
     let mut start = Vec2::ZERO;
     let finish = |cur: &mut Option<Bez>, out: &mut Vec<Bez>| {
-        if let Some(mut b) = cur.take() {
-            if b.closed && b.v.len() > 1 && b.v.first().zip(b.v.last()).is_some_and(|(a, z)| (*a - *z).length() < 1e-4) {
-                // The closing point repeats the first: its in-tangent belongs to the first.
-                let last_in = b.i.pop().unwrap_or(Vec2::ZERO);
-                b.v.pop();
-                b.o.pop();
-                if let Some(first) = b.i.first_mut() {
-                    *first = last_in;
-                }
-            }
-            if b.v.len() > 1 || b.closed {
-                out.push(b);
-            }
+        if let Some(b) = cur.take()
+            && (b.v.len() > 1 || b.closed)
+        {
+            out.push(b);
         }
     };
     for cmd in &path.cmds {
@@ -218,6 +223,7 @@ fn beziers_as_drawn(path: &Path) -> Vec<Bez> {
 fn beziers(path: &Path, m: &Affine) -> Vec<Bez> {
     let mut out = beziers_as_drawn(path);
     for b in &mut out {
+        b.collapse_closing();
         b.straighten();
     }
     if *m != Affine::IDENTITY {
@@ -434,27 +440,34 @@ fn placed_bitmap(doc: &Document, item: &DisplayItem, paths: &[Bez]) -> Option<(B
     if !bez.closed {
         return None;
     }
-    let &[v0, v1, v2, v3] = bez.v.as_slice() else { return None };
-    let raw = [v0, v1, v2, v3];
-    let verts = raw;
+    let (raw, last_in) = match *bez.v.as_slice() {
+        [v0, v1, v2, v3] => ([v0, v1, v2, v3], bez.i.first().copied()?),
+        [v0, v1, v2, v3, v4] if v4 == v0 => ([v0, v1, v2, v3], bez.i.get(4).copied()?),
+        _ => return None,
+    };
     let (w, h) = (b.width as f32, b.height as f32);
     let corners = [matrix.apply(Vec2::new(0.0, 0.0)), matrix.apply(Vec2::new(w, 0.0)), matrix.apply(Vec2::new(w, h)), matrix.apply(Vec2::new(0.0, h))];
     // Deviations are measured on the stage: a sliver too small to see in bitmap pixels can
     // still be several stage pixels once the item is scaled up.
     let m = item.transform;
-    let (verts, corners) = (verts.map(|p| m.apply(p)), corners.map(|p| m.apply(p)));
+    let (verts, corners) = (raw.map(|p| m.apply(p)), corners.map(|p| m.apply(p)));
     let edge = (corners[1] - corners[0]).length().max((corners[2] - corners[1]).length()).max(1.0);
     let tol = (1e-3 * edge).clamp(1e-2, 0.25);
-    // Each edge's handles are measured as drawn (unstraightened): a straight edge has them on
-    // its ends or a third along its chord; anything else bulges on the stage.
+    // Each edge's handles are measured as drawn (unstraightened): a straight edge has both
+    // handles on its chord segment; anything else bows or overshoots on the stage.
+    let on_chord = |p: Vec2, a: Vec2, b: Vec2| {
+        let (dx, dy) = (f64::from(b.x) - f64::from(a.x), f64::from(b.y) - f64::from(a.y));
+        let (px, py) = (f64::from(p.x) - f64::from(a.x), f64::from(p.y) - f64::from(a.y));
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 > 0.0 { ((px * dx + py * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        (px - dx * t).hypot(py - dy * t) <= f64::from(tol)
+    };
     for k in 0..4 {
         let j = (k + 1) % 4;
         let (a, b) = (verts[k], verts[j]);
-        let third = (b - a) * (1.0 / 3.0);
-        let (Some(&to), Some(&ti)) = (bez.o.get(k), bez.i.get(j)) else { return None };
-        let (o, i) = (m.apply(raw[k] + to) - a, m.apply(raw[j] + ti) - b);
-        let straight = |t: Vec2, along: Vec2| t.length() <= tol || (t - along).length() <= tol;
-        if !straight(o, third) || !straight(i, third * -1.0) {
+        let to = bez.o.get(k).copied()?;
+        let ti = if j == 0 { last_in } else { bez.i.get(j).copied()? };
+        if !on_chord(m.apply(raw[k] + to), a, b) || !on_chord(m.apply(raw[j] + ti), a, b) {
             return None;
         }
     }
@@ -479,13 +492,10 @@ fn sample(doc: &Document, item: &DisplayItem, opacity: f32, masks: Vec<Bez>, rep
     if paths.is_empty() {
         return None;
     }
-    // Eligibility looks at the handles as drawn: straightening first would hide a slight curve
-    // that a large scale makes visible.
-    let placed = placed_bitmap(doc, item, &paths);
-    for b in &mut paths {
-        b.straighten();
-    }
-    if let Some((bitmap, xf)) = placed {
+    // Eligibility looks at the path as drawn: collapsing near-duplicate closing points or
+    // straightening cubics in local space first would hide deviations that a large scale makes
+    // visible on the stage.
+    if let Some((bitmap, xf)) = placed_bitmap(doc, item, &paths) {
         let fx = &item.color;
         let alpha = match fx.alpha_factor() {
             Some(a) => opacity * a,
@@ -498,6 +508,10 @@ fn sample(doc: &Document, item: &DisplayItem, opacity: f32, masks: Vec<Bez>, rep
             report.insert("colour effects on bitmaps (not exported; opacity is kept)");
         }
         return Some(Sample { paths: Vec::new(), xf, fill: None, stroke: None, bitmap: Some(bitmap), opacity: alpha, masks, matte: None });
+    }
+    for b in &mut paths {
+        b.collapse_closing();
+        b.straighten();
     }
     let fx = &item.color;
     let (fill, stroke) = if let Some(c) = item.outline {
@@ -1928,6 +1942,90 @@ mod tests {
         };
         assert_eq!(edge(0.0), Some(2));
         assert_ne!(edge(0.0002), Some(2));
+    }
+
+    #[test]
+    fn near_duplicate_closing_vertex_is_not_exported_as_image_layer() {
+        use anicraft_doc::{ColorEffect, Keyframe};
+        use std::sync::Arc;
+        let export = |path: Path| {
+            let (bmp, _) = tiny_bitmap(10);
+            let mut doc = Document::default();
+            doc.bitmaps.push(Arc::new(bmp));
+            let mut el = placed_bitmap_el(70, 10, 4.0, 3.0, Affine::scale(10_000.0, 10_000.0), ColorEffect::Alpha(1.0));
+            if let anicraft_doc::ElementKind::Shape(s) = &mut Arc::make_mut(&mut el).kind {
+                s.path = Arc::new(path);
+            }
+            let mut k0 = Keyframe::new(0, 1);
+            k0.elements = vec![el];
+            Arc::make_mut(&mut doc.timeline_mut(0).layers[0]).keyframes = vec![Arc::new(k0)];
+            to_lottie(&doc, "logo", 0, 0, false)
+        };
+        let rect_with_closing = |end: Vec2| {
+            let mut path = Path::new();
+            path.move_to(Vec2::new(0.0, 0.0))
+                .line_to(Vec2::new(4.0, 0.0))
+                .line_to(Vec2::new(4.0, 3.0))
+                .line_to(Vec2::new(0.0, 3.0))
+                .line_to(end)
+                .close();
+            path
+        };
+
+        // An extra vertex near the start is ~0.69 stage px off at 10000×: not an image layer.
+        let clipped = export(rect_with_closing(Vec2::new(0.000069, 0.000069)));
+        assert_eq!(clipped.layers, 0);
+        assert_eq!(parse(&clipped)["layers"][0]["ty"].as_u64(), None);
+        assert_eq!(clipped.report.get("bitmap fills (not exported yet)"), Some(&1), "{:?}", clipped.report);
+
+        // An exact repeated closing vertex stays eligible as an image layer.
+        let exact = export(rect_with_closing(Vec2::new(0.0, 0.0)));
+        assert_eq!(exact.layers, 1);
+        assert_eq!(parse(&exact)["layers"][0]["ty"].as_u64(), Some(2));
+        assert!(exact.report.is_empty(), "{:?}", exact.report);
+    }
+
+    #[test]
+    fn straight_cubic_handles_anywhere_on_chord_stay_eligible() {
+        use anicraft_doc::{ColorEffect, Keyframe};
+        use std::sync::Arc;
+        let export = |c1: Vec2, c2: Vec2, scale: f32| {
+            let (bmp, _) = tiny_bitmap(10);
+            let mut doc = Document::default();
+            doc.bitmaps.push(Arc::new(bmp));
+            let mut el = placed_bitmap_el(70, 10, 4.0, 3.0, Affine::scale(scale, scale), ColorEffect::Alpha(1.0));
+            let mut path = Path::new();
+            path.move_to(Vec2::new(0.0, 0.0))
+                .cubic_to(c1, c2, Vec2::new(4.0, 0.0))
+                .line_to(Vec2::new(4.0, 3.0))
+                .line_to(Vec2::new(0.0, 3.0))
+                .close();
+            if let anicraft_doc::ElementKind::Shape(s) = &mut Arc::make_mut(&mut el).kind {
+                s.path = Arc::new(path);
+            }
+            let mut k0 = Keyframe::new(0, 1);
+            k0.elements = vec![el];
+            Arc::make_mut(&mut doc.timeline_mut(0).layers[0]).keyframes = vec![Arc::new(k0)];
+            to_lottie(&doc, "logo", 0, 0, false)
+        };
+
+        // Quarter and three-quarter handles draw the exact straight top edge.
+        for scale in [1.0, 10_000.0] {
+            let straight = export(Vec2::new(1.0, 0.0), Vec2::new(3.0, 0.0), scale);
+            assert_eq!(straight.layers, 1, "scale {scale}");
+            assert_eq!(parse(&straight)["layers"][0]["ty"].as_u64(), Some(2), "scale {scale}");
+            assert!(straight.report.is_empty(), "scale {scale}: {:?}", straight.report);
+        }
+
+        // Handles collinear with the edge but outside its endpoints overshoot and are rejected.
+        let overshoot = export(Vec2::new(-1.0, 0.0), Vec2::new(5.0, 0.0), 1.0);
+        assert_eq!(overshoot.layers, 0);
+        assert_eq!(overshoot.report.get("bitmap fills (not exported yet)"), Some(&1), "{:?}", overshoot.report);
+
+        // Handles off the chord bow the edge and are rejected.
+        let bowed = export(Vec2::new(1.0, 0.5), Vec2::new(3.0, 0.5), 1.0);
+        assert_eq!(bowed.layers, 0);
+        assert_eq!(bowed.report.get("bitmap fills (not exported yet)"), Some(&1), "{:?}", bowed.report);
     }
 
     #[test]
