@@ -1582,7 +1582,7 @@ mod tests {
                 name: String::new(),
                 transform: Affine::IDENTITY,
                 color: Default::default(),
-                kind: ElementKind::Shape(Shape { path: std::sync::Arc::new(Path::line(a, b)), fill: None, stroke: Some(st), fill_rule: FillRule::NonZero, merge: true, warp: None }),
+                kind: ElementKind::Shape(Shape { path: std::sync::Arc::new(Path::line(a, b)), fill: None, stroke: Some(st), fill_rule: FillRule::NonZero, merge: true, warp: None, primitive: None }),
             })
         };
         let mut doc = Document::default();

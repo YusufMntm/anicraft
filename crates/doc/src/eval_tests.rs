@@ -1182,6 +1182,7 @@ fn raw_line_el(id: u64, a: Vec2, b: Vec2, color: Rgba, width: f32) -> Element {
             fill_rule: FillRule::NonZero,
             merge: true,
             warp: None,
+            primitive: None,
         }),
     }
 }
