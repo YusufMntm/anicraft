@@ -354,8 +354,8 @@ The **Headless** column at the end of each table says whether `anicraft-cli` and
 
 | Feature | Status | Notes | Headless |
 |---|---|---|---|
-| Import WAV, MP3, Ogg Vorbis | **done** | [ADR 0020](adr/0020-audio.md); [images and sound](guide/images-and-sound.md). |
-| Import AIFF, compressed WAV, FLAC, AAC | **missing** | P-037. |
+| Import WAV (PCM, IMA and MS ADPCM), MP3, Ogg Vorbis | **done** | [ADR 0020](adr/0020-audio.md); [images and sound](guide/images-and-sound.md). Non-PCM WAVs are re-encoded to PCM WAV on HTML export so browsers can play them. |
+| Import AIFF, other compressed WAV, FLAC, AAC | **missing** | P-037. |
 | Sound on a keyframe; waveform on the timeline | **done** | |
 | Sync: Event, Start, Stop, Stream | **done** | |
 | Repeat and loop | **done** | |
@@ -450,8 +450,8 @@ The **Headless** column at the end of each table says whether `anicraft-cli` and
 | Image sequences as frames | **partial**? | Files dropped together are routed by type ([ADR 0059](adr/0059-files-from-the-desktop-recent-files-and-start-screen.md)); numbered files becoming successive keyframes was not verified (P-037). |
 | Illustrator files, with layers | **won't do** as such | A proprietary format. SVG and the vector clipboard (P-038) are the route. |
 | Photoshop files, with layers | **missing** | The layer format is documented publicly; a candidate through craft-libs (P-038). |
-| Sound: WAV, MP3, Ogg | **done** | |
-| Sound: AIFF, FLAC, ADPCM WAV | **missing** | P-037. |
+| Sound: WAV (PCM, IMA and MS ADPCM), MP3, Ogg | **done** | |
+| Sound: AIFF, FLAC | **missing** | P-037. |
 | Video | **done** | See Video. |
 | Vectors from the clipboard | **missing** | P-038 ([#62](https://github.com/storytold/anicraft/issues/62)). |
 | Colour palettes: `.gpl`, our JSON | **done** | |
