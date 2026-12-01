@@ -153,8 +153,9 @@ impl Bez {
     }
 }
 
-/// A path's subpaths as Lottie beziers through `m` (quadratics become cubics).
-fn beziers(path: &Path, m: &Affine) -> Vec<Bez> {
+/// A path's subpaths as Lottie beziers in its own space, with every cubic's handles as drawn
+/// (quadratics become cubics).
+fn beziers_as_drawn(path: &Path) -> Vec<Bez> {
     let mut out: Vec<Bez> = Vec::new();
     let mut cur: Option<Bez> = None;
     let mut start = Vec2::ZERO;
@@ -209,6 +210,13 @@ fn beziers(path: &Path, m: &Affine) -> Vec<Bez> {
         }
     }
     finish(&mut cur, &mut out);
+    out
+}
+
+/// A path's subpaths as Lottie beziers through `m` (quadratics become cubics, straight cubics
+/// lines: [`Bez::straighten`]).
+fn beziers(path: &Path, m: &Affine) -> Vec<Bez> {
+    let mut out = beziers_as_drawn(path);
     for b in &mut out {
         b.straighten();
     }
@@ -427,7 +435,8 @@ fn placed_bitmap(doc: &Document, item: &DisplayItem, paths: &[Bez]) -> Option<(B
         return None;
     }
     let &[v0, v1, v2, v3] = bez.v.as_slice() else { return None };
-    let verts = [v0, v1, v2, v3];
+    let raw = [v0, v1, v2, v3];
+    let verts = raw;
     let (w, h) = (b.width as f32, b.height as f32);
     let corners = [matrix.apply(Vec2::new(0.0, 0.0)), matrix.apply(Vec2::new(w, 0.0)), matrix.apply(Vec2::new(w, h)), matrix.apply(Vec2::new(0.0, h))];
     // Deviations are measured on the stage: a sliver too small to see in bitmap pixels can
@@ -436,9 +445,18 @@ fn placed_bitmap(doc: &Document, item: &DisplayItem, paths: &[Bez]) -> Option<(B
     let (verts, corners) = (verts.map(|p| m.apply(p)), corners.map(|p| m.apply(p)));
     let edge = (corners[1] - corners[0]).length().max((corners[2] - corners[1]).length()).max(1.0);
     let tol = (1e-3 * edge).clamp(1e-2, 0.25);
-    let handles = bez.v.iter().zip(&bez.i).chain(bez.v.iter().zip(&bez.o));
-    if handles.map(|(&v, &t)| m.apply(v + t) - m.apply(v)).any(|t| t.length() > tol) {
-        return None;
+    // Each edge's handles are measured as drawn (unstraightened): a straight edge has them on
+    // its ends or a third along its chord; anything else bulges on the stage.
+    for k in 0..4 {
+        let j = (k + 1) % 4;
+        let (a, b) = (verts[k], verts[j]);
+        let third = (b - a) * (1.0 / 3.0);
+        let (Some(&to), Some(&ti)) = (bez.o.get(k), bez.i.get(j)) else { return None };
+        let (o, i) = (m.apply(raw[k] + to) - a, m.apply(raw[j] + ti) - b);
+        let straight = |t: Vec2, along: Vec2| t.length() <= tol || (t - along).length() <= tol;
+        if !straight(o, third) || !straight(i, third * -1.0) {
+            return None;
+        }
     }
     let is_rect = (0..4).any(|start| {
         (0..4).all(|k| (verts[(start + k) % 4] - corners[k]).length() <= tol)
@@ -457,11 +475,17 @@ fn sample(doc: &Document, item: &DisplayItem, opacity: f32, masks: Vec<Bez>, rep
     if !m.is_finite() {
         return None;
     }
-    let paths = beziers(&item.path, &Affine::IDENTITY);
+    let mut paths = beziers_as_drawn(&item.path);
     if paths.is_empty() {
         return None;
     }
-    if let Some((bitmap, xf)) = placed_bitmap(doc, item, &paths) {
+    // Eligibility looks at the handles as drawn: straightening first would hide a slight curve
+    // that a large scale makes visible.
+    let placed = placed_bitmap(doc, item, &paths);
+    for b in &mut paths {
+        b.straighten();
+    }
+    if let Some((bitmap, xf)) = placed {
         let fx = &item.color;
         let alpha = match fx.alpha_factor() {
             Some(a) => opacity * a,
@@ -1878,6 +1902,31 @@ mod tests {
         assert_eq!(ty(4.0), Some(2));
         // 0.005 bitmap pixels short is five stage pixels: the cropped fill stays a shape.
         assert_ne!(ty(3.995), Some(2));
+
+        // A top edge bowed 0.0002 bitmap pixels, which the shape writer straightens, still
+        // clips 1.5 stage pixels at 10000×: it stays a shape. The same edge as an exactly
+        // straight cubic is still an image.
+        let edge = |bow: f32| {
+            let (bmp, _) = tiny_bitmap(10);
+            let mut doc = Document::default();
+            doc.bitmaps.push(Arc::new(bmp));
+            let mut el = placed_bitmap_el(70, 10, 4.0, 3.0, Affine::scale(10_000.0, 10_000.0), ColorEffect::Alpha(1.0));
+            let mut path = Path::new();
+            path.move_to(Vec2::new(0.0, 0.0))
+                .cubic_to(Vec2::new(4.0 / 3.0, bow), Vec2::new(8.0 / 3.0, bow), Vec2::new(4.0, 0.0))
+                .line_to(Vec2::new(4.0, 3.0))
+                .line_to(Vec2::new(0.0, 3.0))
+                .close();
+            if let anicraft_doc::ElementKind::Shape(s) = &mut Arc::make_mut(&mut el).kind {
+                s.path = Arc::new(path);
+            }
+            let mut k0 = Keyframe::new(0, 1);
+            k0.elements = vec![el];
+            Arc::make_mut(&mut doc.timeline_mut(0).layers[0]).keyframes = vec![Arc::new(k0)];
+            parse(&to_lottie(&doc, "logo", 0, 0, false))["layers"][0]["ty"].as_u64()
+        };
+        assert_eq!(edge(0.0), Some(2));
+        assert_ne!(edge(0.0002), Some(2));
     }
 
     #[test]
