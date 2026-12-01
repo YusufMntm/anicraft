@@ -272,6 +272,16 @@ fn time_scrub_frame(start_x: f32, start_frame: u32, x: f32, frames: u32) -> u32 
     (i64::from(start_frame).saturating_add(delta as i64)).clamp(0, i64::from(last)) as u32
 }
 
+/// Applies the Time Scrub pointer position `x`, moving the playhead only when the target frame
+/// differs from the current one.
+fn apply_time_scrub(app: &mut App, start_x: f32, start_frame: u32, x: f32) {
+    app.playing = false;
+    let target = time_scrub_frame(start_x, start_frame, x, app.s.frame_count());
+    if target != app.s.frame {
+        app.run("timeline.goto", json!({"frame": target}));
+    }
+}
+
 fn to_v(p: Pos2) -> Vec2 {
     Vec2::new(p.x, p.y)
 }
@@ -680,11 +690,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             (Drag::TimeScrub { start_x, start_frame }, _) => {
                 let (start_x, start_frame) = (*start_x, *start_frame);
                 if let Some(p) = resp.interact_pointer_pos() {
-                    app.playing = false;
-                    let target = time_scrub_frame(start_x, start_frame, p.x, app.s.frame_count());
-                    if target != app.s.frame {
-                        app.run("timeline.goto", json!({"frame": target}));
-                    }
+                    apply_time_scrub(app, start_x, start_frame, p.x);
                 }
             }
             (Drag::CameraMove { last }, Some(c)) => {
@@ -916,7 +922,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
             }
             Drag::Shape { start, cur } => create_shape(app, start, cur, shift, alt),
-            Drag::Pan | Drag::TimeScrub { .. } | Drag::None | Drag::CameraWheel { .. } => {}
+            Drag::TimeScrub { start_x, start_frame } => {
+                if let Some(p) = resp.interact_pointer_pos() {
+                    apply_time_scrub(app, start_x, start_frame, p.x);
+                }
+            }
+            Drag::Pan | Drag::None | Drag::CameraWheel { .. } => {}
         }
         app.drag = Drag::None;
         app.snap_ring = None;
@@ -6612,6 +6623,59 @@ mod pointer_tests {
         assert_eq!(app.s.history_len(), history_before, "Time Scrub adds no undo step");
         assert_eq!(app.s.revision, revision_before, "Time Scrub does not bump document revision");
         assert_eq!(app.s.doc, doc_before, "Time Scrub leaves the document untouched");
+    }
+
+    #[test]
+    fn time_scrub_applies_final_pointer_position_on_release() {
+        let (mut app, ctx, _) = scene();
+        app.run("timeline.insert_frame", json!({"count": 19}));
+        let start_frame = 5;
+        app.run("timeline.goto", json!({"frame": start_frame}));
+        app.tool = Tool::TimeScrub;
+
+        let mut t = 2.0;
+        let mut step = |app: &mut App, events: Vec<Event>| {
+            t += 0.05;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 940.0))), time: Some(t), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+            out.textures_delta.clear();
+        };
+
+        let p0 = app.stage_cache.canvas.center();
+        let mid = pos2(p0.x + TIME_SCRUB_STEP, p0.y);
+        let end = pos2(p0.x + 3.0 * TIME_SCRUB_STEP, p0.y);
+        let expected_end = time_scrub_frame(p0.x, start_frame, end.x, app.s.frame_count());
+
+        // Press, move one step, then move further and release in the same UI frame.
+        step(&mut app, vec![Event::PointerMoved(p0)]);
+        step(&mut app, vec![button(p0, true)]);
+        step(&mut app, vec![Event::PointerMoved(mid)]);
+        let mid_frame = app.s.frame;
+        assert!(mid_frame > start_frame, "mid-drag advances the playhead");
+
+        let history_before = app.s.history_len();
+        let revision_before = app.s.revision;
+        step(&mut app, vec![Event::PointerMoved(end), button(end, false)]);
+        assert_eq!(app.drag, Drag::None, "releasing clears the Time Scrub drag");
+        assert!(app.s.frame > mid_frame, "release-frame movement still advances the playhead");
+        assert_eq!(app.s.frame, expected_end, "playhead reaches the frame at the release position");
+        assert_eq!(app.s.history_len(), history_before, "Time Scrub adds no undo step on release");
+        assert_eq!(app.s.revision, revision_before, "Time Scrub does not bump revision on release");
+
+        // Releasing at the same position as the last drag frame keeps the playhead and state unchanged.
+        let frame_before = app.s.frame;
+        let state_before = app.s.state;
+        step(&mut app, vec![Event::PointerMoved(p0)]);
+        step(&mut app, vec![button(p0, true)]);
+        step(&mut app, vec![Event::PointerMoved(mid)]);
+        let settled_frame = app.s.frame;
+        assert!(settled_frame > frame_before);
+        step(&mut app, vec![button(mid, false)]);
+        assert_eq!(app.drag, Drag::None);
+        assert_eq!(app.s.frame, settled_frame, "releasing without moving keeps the same frame");
+        assert_eq!(app.s.state, state_before);
+        assert_eq!(app.s.history_len(), history_before);
+        assert_eq!(app.s.revision, revision_before);
     }
 }
 
