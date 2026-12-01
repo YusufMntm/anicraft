@@ -1880,6 +1880,7 @@ mod tests {
             fill_rule: FillRule::NonZero,
             merge: false,
             warp: None,
+            primitive: None,
         };
         std::sync::Arc::new(Element { id: ElementId(el_id), name: "logo.png".into(), transform, color, kind: ElementKind::Shape(shape) })
     }

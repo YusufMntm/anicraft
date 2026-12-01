@@ -242,6 +242,7 @@ fn placed_bitmaps_play_as_evaluated_with_few_keys() {
         fill_rule: anicraft_engine::geom::FillRule::NonZero,
         merge: false,
         warp: None,
+        primitive: None,
     };
     let img = |id: u64, m: Affine, alpha: f32| {
         Arc::new(Element { id: ElementId(id), name: "badge.png".into(), transform: m, color: ColorEffect::Alpha(alpha), kind: ElementKind::Shape(img_shape.clone()) })
