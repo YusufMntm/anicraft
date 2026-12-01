@@ -257,6 +257,21 @@ fn tiles_for(z: f32, stage_px: (u32, u32), px: [f32; 4], margin: u32, bg: Option
 /// Most selected elements whose own transformation points Free Transform marks (ADR 0109).
 const MAX_ORIGIN_MARKS: usize = 400;
 
+/// Horizontal screen points per frame for the Time Scrub tool: scales with the interface scale
+/// (egui points), not with the stage zoom.
+const TIME_SCRUB_STEP: f32 = 8.0;
+
+/// Target frame for a Time Scrub drag that started at `start_x` on `start_frame` and is now at
+/// `x`, clamped to the timeline's range `0..frames` (same end bound as dragging the timeline ruler).
+fn time_scrub_frame(start_x: f32, start_frame: u32, x: f32, frames: u32) -> u32 {
+    let last = frames.saturating_sub(1);
+    let delta = ((x - start_x) / TIME_SCRUB_STEP).round();
+    if !delta.is_finite() {
+        return start_frame.min(last);
+    }
+    (i64::from(start_frame).saturating_add(delta as i64)).clamp(0, i64::from(last)) as u32
+}
+
 fn to_v(p: Pos2) -> Vec2 {
     Vec2::new(p.x, p.y)
 }
@@ -396,7 +411,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let pointer = resp.hover_pos().or_else(|| resp.interact_pointer_pos());
     app.cursor_stage = pointer.filter(|p| canvas.contains(*p)).map(to_stage);
     let panning = app.tool == Tool::Hand || space || resp.dragged_by(egui::PointerButton::Middle);
-    let paused = preview && !panning && !matches!(app.tool, Tool::Camera | Tool::Hand | Tool::Zoom | Tool::Select);
+    let paused = preview && !panning && !matches!(app.tool, Tool::Camera | Tool::Hand | Tool::Zoom | Tool::TimeScrub | Tool::Select);
     // The Selection tool on the movie's picture: points there are the picture's (ADR 0082).
     let through = preview && !panning && app.tool == Tool::Select;
     // A drag from a ruler makes a guide (ADR 0076).
@@ -496,6 +511,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     CursorIcon::ZoomIn
                 }
             }
+            Tool::TimeScrub => CursorIcon::ResizeHorizontal,
             _ => CursorIcon::Default,
         };
         ui.ctx().set_cursor_icon(icon);
@@ -519,6 +535,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     if app.tool == Tool::Pen && !panning && !paused {
         crate::pathtools::pen_input(app, ui, &resp, xf);
+    }
+    if app.tool == Tool::TimeScrub && !panning && !paused && resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
+        app.playing = false;
     }
 
     if resp.drag_started() {
@@ -617,6 +636,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 Tool::Camera => crate::camera_tool::drag_start(app, &cam_geo, press),
                 Tool::Hand => Drag::Pan,
                 Tool::Zoom => Drag::None,
+                Tool::TimeScrub => {
+                    app.playing = false;
+                    Drag::TimeScrub { start_x: press.x, start_frame: app.s.frame }
+                }
             }
         };
     }
@@ -650,6 +673,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
         match (&mut app.drag, cur) {
             (Drag::Pan, _) => app.view.pan += resp.drag_delta(),
+            (Drag::TimeScrub { start_x, start_frame }, _) => {
+                let (start_x, start_frame) = (*start_x, *start_frame);
+                if let Some(p) = resp.interact_pointer_pos() {
+                    app.playing = false;
+                    let target = time_scrub_frame(start_x, start_frame, p.x, app.s.frame_count());
+                    if target != app.s.frame {
+                        app.run("timeline.goto", json!({"frame": target}));
+                    }
+                }
+            }
             (Drag::CameraMove { last }, Some(c)) => {
                 let mut l = *last;
                 crate::camera_tool::move_to(app, &mut l, to_v(c));
@@ -870,7 +903,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 app.run("raw.select_area", json!({"points": points, "add": shift}));
             }
             Drag::Shape { start, cur } => create_shape(app, start, cur, shift, alt),
-            Drag::Pan | Drag::None | Drag::CameraWheel { .. } => {}
+            Drag::Pan | Drag::TimeScrub { .. } | Drag::None | Drag::CameraWheel { .. } => {}
         }
         app.drag = Drag::None;
         app.snap_ring = None;
@@ -955,6 +988,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 Tool::Zoom => {
                     app.zoom_by(canvas, p, if alt { 0.5 } else { 2.0 }, ppp);
                 }
+                Tool::TimeScrub => app.playing = false,
                 _ => {}
             }
         }
@@ -6473,6 +6507,82 @@ mod pointer_tests {
         app.invoke("edit.delete");
         assert!(app.s.visible_elements().is_empty(), "delete removed marqueed artwork across frames");
         assert!(app.s.selection.is_empty() && app.onion_ui.sel.is_empty());
+    }
+
+    #[test]
+    fn time_scrub_drags_playhead_clamps_and_leaves_document_unchanged() {
+        let (mut app, ctx, _) = scene();
+        // Give the timeline 20 frames (0..=19) and start in the middle.
+        app.run("timeline.insert_frame", json!({"count": 19}));
+        assert_eq!(app.s.frame_count(), 20);
+        app.run("timeline.goto", json!({"frame": 5}));
+        assert_eq!(app.s.frame, 5);
+
+        let doc_before = app.s.doc.clone();
+        let history_before = app.s.history_len();
+        let revision_before = app.s.revision;
+        app.tool = Tool::TimeScrub;
+
+        let mut t = 2.0;
+        let mut step = |app: &mut App, events: Vec<Event>| {
+            t += 0.05;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 940.0))), time: Some(t), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            out.platform_output.cursor_icon
+        };
+
+        let p0 = app.stage_cache.canvas.center();
+        let cursor = step(&mut app, vec![Event::PointerMoved(p0)]);
+        assert_eq!(cursor, egui::CursorIcon::ResizeHorizontal, "Time Scrub shows horizontal resize cursor on the stage");
+
+        // Drag right by 6 frames' worth from frame 5 -> frame 11.
+        step(&mut app, vec![button(p0, true)]);
+        step(&mut app, vec![Event::PointerMoved(pos2(p0.x + 6.0 * TIME_SCRUB_STEP, p0.y))]);
+        assert_eq!(app.s.frame, 11, "dragging right advances the playhead from its start frame");
+
+        // Drag back left past the start point: playhead moves back to 5 - 3 = 2.
+        step(&mut app, vec![Event::PointerMoved(pos2(p0.x - 3.0 * TIME_SCRUB_STEP, p0.y))]);
+        assert_eq!(app.s.frame, 2, "dragging back moves the playhead backward");
+
+        // Drag far left and far right: clamped to the timeline's first and last frame.
+        step(&mut app, vec![Event::PointerMoved(pos2(p0.x - 40.0 * TIME_SCRUB_STEP, p0.y))]);
+        assert_eq!(app.s.frame, 0, "dragging past the start clamps to frame 0");
+        let last = app.s.frame_count() - 1;
+        step(&mut app, vec![Event::PointerMoved(pos2(p0.x + 80.0 * TIME_SCRUB_STEP, p0.y))]);
+        assert_eq!(app.s.frame, last, "dragging past the end clamps to the last frame");
+
+        step(&mut app, vec![button(pos2(p0.x + 80.0 * TIME_SCRUB_STEP, p0.y), false)]);
+        step(&mut app, Vec::new());
+        assert_eq!(app.drag, Drag::None);
+
+        // If playback is running, scrubbing stops it first and moves relative to where it stopped.
+        app.run("timeline.goto", json!({"frame": 4}));
+        app.playing = true;
+        step(&mut app, vec![Event::PointerMoved(p0)]);
+        step(&mut app, vec![button(p0, true)]);
+        assert!(!app.playing, "Time Scrub stops playback on press");
+        let stopped_at = app.s.frame;
+        step(&mut app, vec![Event::PointerMoved(pos2(p0.x + 3.0 * TIME_SCRUB_STEP, p0.y))]);
+        assert_eq!(app.s.frame, stopped_at + 3, "scrub moves forward from the frame playback stopped on");
+        step(&mut app, vec![button(pos2(p0.x + 3.0 * TIME_SCRUB_STEP, p0.y), false)]);
+        step(&mut app, Vec::new());
+
+        // Stage zoom does not change the screen-point step per frame.
+        app.run("timeline.goto", json!({"frame": 5}));
+        app.view.zoom *= 4.0;
+        app.view.fit = false;
+        step(&mut app, vec![Event::PointerMoved(p0)]);
+        step(&mut app, vec![button(p0, true)]);
+        step(&mut app, vec![Event::PointerMoved(pos2(p0.x + 4.0 * TIME_SCRUB_STEP, p0.y))]);
+        assert_eq!(app.s.frame, 9, "screen distance per frame does not depend on stage zoom");
+        step(&mut app, vec![button(pos2(p0.x + 4.0 * TIME_SCRUB_STEP, p0.y), false)]);
+        step(&mut app, Vec::new());
+
+        // Time Scrub never mutates the document or pushes an undo step.
+        assert_eq!(app.s.history_len(), history_before, "Time Scrub adds no undo step");
+        assert_eq!(app.s.revision, revision_before, "Time Scrub does not bump document revision");
+        assert_eq!(app.s.doc, doc_before, "Time Scrub leaves the document untouched");
     }
 }
 
