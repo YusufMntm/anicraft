@@ -354,7 +354,7 @@ The **Headless** column at the end of each table says whether `anicraft-cli` and
 
 | Feature | Status | Notes | Headless |
 |---|---|---|---|
-| Import WAV (PCM, IMA and MS ADPCM), MP3, Ogg Vorbis | **done** | [ADR 0020](adr/0020-audio.md); [images and sound](guide/images-and-sound.md). Non-PCM WAVs are re-encoded to PCM WAV on HTML export so browsers can play them. |
+| Import WAV (PCM, IMA and MS ADPCM), MP3, Ogg Vorbis | **done** | [ADR 0020](adr/0020-audio.md); [images and sound](guide/images-and-sound.md). On HTML export, WAVs that are not mono or stereo PCM or float (ADPCM, or more than two channels) are re-encoded to 16-bit PCM WAV so browsers can play them. |
 | Import AIFF, other compressed WAV, FLAC, AAC | **missing** | P-037. |
 | Sound on a keyframe; waveform on the timeline | **done** | |
 | Sync: Event, Start, Stop, Stream | **done** | |
