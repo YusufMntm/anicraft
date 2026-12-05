@@ -273,12 +273,15 @@ fn time_scrub_frame(start_x: f32, start_frame: u32, x: f32, frames: u32) -> u32 
 }
 
 /// Applies the Time Scrub pointer position `x`, moving the playhead only when the target frame
-/// differs from the current one.
-fn apply_time_scrub(app: &mut App, start_x: f32, start_frame: u32, x: f32) {
+/// differs from the current one. A move asks for one more frame: `App::frame` already ran
+/// `scrub_sound` before the stage drew, and a playhead move does not change the revision, so
+/// without it the sound for the new frame would wait for the next input.
+fn apply_time_scrub(app: &mut App, ctx: &egui::Context, start_x: f32, start_frame: u32, x: f32) {
     app.playing = false;
     let target = time_scrub_frame(start_x, start_frame, x, app.s.frame_count());
     if target != app.s.frame {
         app.run("timeline.goto", json!({"frame": target}));
+        ctx.request_repaint();
     }
 }
 
@@ -690,7 +693,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             (Drag::TimeScrub { start_x, start_frame }, _) => {
                 let (start_x, start_frame) = (*start_x, *start_frame);
                 if let Some(p) = resp.interact_pointer_pos() {
-                    apply_time_scrub(app, start_x, start_frame, p.x);
+                    apply_time_scrub(app, ui.ctx(), start_x, start_frame, p.x);
                 }
             }
             (Drag::CameraMove { last }, Some(c)) => {
@@ -924,7 +927,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             Drag::Shape { start, cur } => create_shape(app, start, cur, shift, alt),
             Drag::TimeScrub { start_x, start_frame } => {
                 if let Some(p) = resp.interact_pointer_pos() {
-                    apply_time_scrub(app, start_x, start_frame, p.x);
+                    apply_time_scrub(app, ui.ctx(), start_x, start_frame, p.x);
                 }
             }
             Drag::Pan | Drag::None | Drag::CameraWheel { .. } => {}
