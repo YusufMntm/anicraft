@@ -470,6 +470,9 @@ impl Fonts {
             // Per `(bold, italic)`: candidate faces and how many at the front came from
             // `fallback_list` (wide-search additions follow them, highest `style_rank` first).
             let mut lists: HashMap<(bool, bool), (Vec<fontdb::ID>, usize)> = HashMap::new();
+            // Completed wide-search probes within this layout, keyed by `(char, bold, italic)`,
+            // so repeating an already-resolved character doesn't spend more of `MAX_WIDE_SEARCHES`.
+            let mut probed: HashMap<(char, bool, bool), Option<fontdb::ID>> = HashMap::new();
             let mut searches = 0usize;
             for (si, seg) in segs.iter().enumerate() {
                 let Some(list) = shaped.get(si).filter(|l| l.iter().any(|g| g.notdef)) else { continue };
@@ -494,21 +497,48 @@ impl Fonts {
                         let picked_id = pick.and_then(|f| candidates.get(f).copied());
                         let mismatched_wide = pick.is_some_and(|f| f >= *listed) && picked_id.is_some_and(|id| self.style_rank(id, st.bold, st.italic) < EXACT_STYLE);
                         let probe = lacks(picked_id, &mut cover).or_else(|| mismatched_wide.then(|| lacks(None, &mut cover)).flatten());
-                        if let Some(c) = probe
-                            && searches < MAX_WIDE_SEARCHES
-                        {
-                            searches += 1;
-                            if let Some(id) = self
-                                .any_face_with(c, st.bold, st.italic)
-                                .filter(|id| *id != own && !candidates.contains(id) && (fallback_ids.len() < MAX_FALLBACK_FACES || fallback_ids.contains(id)))
-                            {
-                                let rank = self.style_rank(id, st.bold, st.italic);
-                                let at = candidates
-                                    .get(*listed..)
-                                    .and_then(|tail| tail.iter().position(|known| self.style_rank(*known, st.bold, st.italic) < rank))
-                                    .map_or(candidates.len(), |i| *listed + i);
-                                candidates.insert(at, id);
-                                pick = pick_face(&drawn, had, candidates.len(), &mut |f, c| candidates.get(f).is_some_and(|id| cover.has(*id, c)));
+                        if let Some(c) = probe {
+                            let styled = if let Some(&found) = probed.get(&(c, st.bold, st.italic)) {
+                                Some(found)
+                            } else if searches < MAX_WIDE_SEARCHES {
+                                searches += 1;
+                                let found = self.any_face_with(c, st.bold, st.italic);
+                                probed.insert((c, st.bold, st.italic), found);
+                                Some(found)
+                            } else {
+                                None
+                            };
+                            if let Some(found) = styled {
+                                let insert = |candidates: &mut Vec<fontdb::ID>, id: fontdb::ID| -> bool {
+                                    if id == own || candidates.contains(&id) || (fallback_ids.len() >= MAX_FALLBACK_FACES && !fallback_ids.contains(&id)) {
+                                        return false;
+                                    }
+                                    let rank = self.style_rank(id, st.bold, st.italic);
+                                    let at = candidates
+                                        .get(*listed..)
+                                        .and_then(|tail| tail.iter().position(|known| self.style_rank(*known, st.bold, st.italic) < rank))
+                                        .map_or(candidates.len(), |i| *listed + i);
+                                    candidates.insert(at, id);
+                                    true
+                                };
+                                if let Some(id) = found
+                                    && insert(candidates, id)
+                                {
+                                    pick = pick_face(&drawn, had, candidates.len(), &mut |f, c| candidates.get(f).is_some_and(|id| cover.has(*id, c)));
+                                }
+                                // When the styled face doesn't cover the whole cluster (e.g. a
+                                // base letter plus combining mark), also consider a Regular face
+                                // that covers all of it.
+                                let picked_id = pick.and_then(|f| candidates.get(f).copied());
+                                if (st.bold || st.italic) && found.is_some() && lacks(picked_id, &mut cover).is_some() {
+                                    let reg = *probed.entry((c, false, false)).or_insert_with(|| self.any_face_with(c, false, false));
+                                    if let Some(id) = reg
+                                        && drawn.iter().all(|ch| cover.has(id, *ch))
+                                        && insert(candidates, id)
+                                    {
+                                        pick = pick_face(&drawn, had, candidates.len(), &mut |f, c| candidates.get(f).is_some_and(|id| cover.has(*id, c)));
+                                    }
+                                }
                             }
                         }
                         chosen = pick.and_then(|f| candidates.get(f).copied()).and_then(|id| match fallback_ids.iter().position(|known| *known == id) {

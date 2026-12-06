@@ -156,19 +156,27 @@ impl Fonts {
         let has_outline = |id: fontdb::ID| {
             self.db.with_face_data(id, |data, index| skrifa::FontRef::from_index(data, index).is_ok_and(|f| f.charmap().map(c).is_some() && f.outline_glyphs().format().is_some())).unwrap_or(false)
         };
-        let found = faces.into_iter().take(crate::MAX_FALLBACK_SEARCH).find(|(_, id)| has_outline(*id)).map(|(family, id)| {
+        let regular_match = faces.into_iter().take(crate::MAX_FALLBACK_SEARCH).find(|(_, id)| has_outline(*id));
+        let query_in = |family: &str, id: fontdb::ID, b: bool, i: bool| {
             let q = fontdb::Query {
                 families: &[fontdb::Family::Name(family)],
-                weight: if bold { fontdb::Weight::BOLD } else { fontdb::Weight::NORMAL },
+                weight: if b { fontdb::Weight::BOLD } else { fontdb::Weight::NORMAL },
                 stretch: fontdb::Stretch::Normal,
-                style: if italic { fontdb::Style::Italic } else { fontdb::Style::Normal },
+                style: if i { fontdb::Style::Italic } else { fontdb::Style::Normal },
             };
             self.db.query(&q).filter(|styled| *styled == id || has_outline(*styled)).unwrap_or(id)
-        });
-        if let Ok(mut known) = self.wide.lock()
-            && known.len() < MAX_REMEMBERED
-        {
-            known.insert((c, bold, italic), found);
+        };
+        let found = regular_match.map(|(family, id)| query_in(family, id, bold, italic));
+        let reg_found = (bold || italic).then(|| regular_match.map(|(family, id)| query_in(family, id, false, false)));
+        if let Ok(mut known) = self.wide.lock() {
+            if known.len() < MAX_REMEMBERED {
+                known.insert((c, bold, italic), found);
+            }
+            if let Some(reg) = reg_found
+                && known.len() < MAX_REMEMBERED
+            {
+                known.entry((c, false, false)).or_insert(reg);
+            }
         }
         found
     }

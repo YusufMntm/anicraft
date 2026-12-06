@@ -423,6 +423,78 @@ fn fallback_style_does_not_depend_on_character_order() {
     assert!(adv(&bi_reg_first, 2) > adv(&bi_reg_first, 1));
 }
 
+/// Issue #754 (review): repeating a character whose wide search already resolved (even to a
+/// non-matching style) must not spend more of `MAX_WIDE_SEARCHES` and starve later characters.
+#[test]
+fn repeated_fallback_character_does_not_exhaust_wide_search_budget() {
+    let lay_bold = |f: &Fonts, family: &str, text: &str| {
+        let runs = [Run { chars: usize::MAX, style: RunStyle { family: family.into(), size: 20.0, bold: true, ..RunStyle::default() } }];
+        f.layout_rich(&RichText { text, runs: &runs, paragraphs: &[], width: None }, true).unwrap()
+    };
+    let f = Fonts::from_faces([
+        testfont::styled_font("Test Latin", LATIN, 500, false, false),
+        testfont::styled_font("Test Latin", LATIN, 600, true, false),
+        testfont::styled_font("A Partial", "\u{1230}", 500, false, false),
+        testfont::styled_font("A Partial", "\u{121d}", 900, true, false),
+        testfont::styled_font("B Other", "\u{120b}", 550, false, false),
+        testfont::styled_font("B Other", "\u{120b}", 950, true, false),
+    ]);
+    let repeats = MAX_WIDE_SEARCHES + 4;
+    let text = format!("a{}\u{120b}", "\u{1230}".repeat(repeats));
+    let l = lay_bold(&f, "Test Latin", &text);
+    assert_eq!((l.missing, boxes(&l), l.fallbacks.clone()), (0, 0, vec!["A Partial".to_string(), "B Other".to_string()]));
+    let last_index = (1 + repeats) as u32;
+    let last_adv = l.glyphs.iter().find(|g| g.index == last_index).unwrap().advance;
+    let explicit_bold = lay_bold(&f, "B Other", "\u{120b}").glyphs[0].advance;
+    assert_eq!(last_adv, explicit_bold, "later character still discovers its styled fallback face");
+}
+
+/// Issue #754 (review): when a styled wide-search face lacks part of a combining-mark cluster,
+/// a Regular face that covers the whole cluster is used instead of drawing the mark as missing,
+/// while a styled face that covers the whole cluster remains the first choice.
+#[test]
+fn bold_cluster_falls_back_to_regular_face_that_covers_all_of_it() {
+    let lay_bold = |f: &Fonts, family: &str, text: &str| {
+        let runs = [Run { chars: usize::MAX, style: RunStyle { family: family.into(), size: 20.0, bold: true, ..RunStyle::default() } }];
+        f.layout_rich(&RichText { text, runs: &runs, paragraphs: &[], width: None }, true).unwrap()
+    };
+    let partial_bold = Fonts::from_faces([
+        testfont::styled_font("Test Latin", LATIN, 500, false, false),
+        testfont::styled_font("Test Latin", LATIN, 600, true, false),
+        testfont::styled_font("Mark Fallback", "e\u{0301}", 800, false, false),
+        testfont::styled_font("Mark Fallback", "\u{0301}", 950, true, false),
+    ]);
+    let glyph_width = |l: &Layout, index: u32| l.glyphs.iter().find(|g| g.index == index).unwrap().outline.bounds().width();
+    let l = lay_bold(&partial_bold, "Test Latin", "e\u{0301}x");
+    assert_eq!((l.missing, boxes(&l), l.fallbacks.clone()), (0, 0, vec!["Mark Fallback".to_string()]));
+    let cluster: Vec<&PlacedGlyph> = l.glyphs.iter().filter(|g| g.index == 0).collect();
+    assert_eq!(cluster.len(), 2, "base letter and combining mark are shaped together");
+    assert!(cluster.iter().any(|g| g.advance == 16.0), "base letter comes from the Regular face: {cluster:?}");
+    let regular_w = glyph_width(&l, 0);
+    assert!(cluster.iter().all(|g| (g.outline.bounds().width() - regular_w).abs() < 0.01), "both glyphs in the cluster come from the Regular face");
+    assert_eq!(l.glyphs.iter().find(|g| g.index == 2).unwrap().advance, 12.0, "following letter keeps the bold run face");
+
+    // Even after a standalone mark probes the Bold face first, a later base+mark cluster still
+    // finds the Regular face while the standalone mark keeps Bold.
+    let mixed = lay_bold(&partial_bold, "Test Latin", "\u{0301} e\u{0301}");
+    assert_eq!((mixed.missing, boxes(&mixed), mixed.fallbacks.clone()), (0, 0, vec!["Mark Fallback".to_string()]));
+    let solo_w = glyph_width(&mixed, 0);
+    let pair_w = glyph_width(&mixed, 2);
+    assert!(solo_w > pair_w, "standalone mark keeps Bold ({solo_w}) while base+mark uses Regular ({pair_w})");
+
+    // When the Bold face covers the whole cluster, it remains the first choice over Regular.
+    let full_bold = Fonts::from_faces([
+        testfont::styled_font("Test Latin", LATIN, 500, false, false),
+        testfont::styled_font("Test Latin", LATIN, 600, true, false),
+        testfont::styled_font("Mark Fallback", "e\u{0301}", 800, false, false),
+        testfont::styled_font("Mark Fallback", "e\u{0301}", 950, true, false),
+    ]);
+    let styled = lay_bold(&full_bold, "Test Latin", "e\u{0301}x");
+    assert_eq!((styled.missing, boxes(&styled), styled.fallbacks.clone()), (0, 0, vec!["Mark Fallback".to_string()]));
+    let styled_w = glyph_width(&styled, 0);
+    assert!(styled_w > pair_w, "full-coverage Bold face ({styled_w}) beats Regular ({pair_w})");
+}
+
 /// From outside PR #40: a mark its letter's face lacks takes the letter along to a face with
 /// both, so the two are shaped together.
 #[test]
