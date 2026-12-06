@@ -1541,6 +1541,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         // depth (ADR 0082).
         if preview {
             let v = app.s.camera_view(layer).unwrap_or(Affine::IDENTITY);
+            if !show_chrome {
+                // Dragging to move hides the box here too; a symbol or group keeps its transformation
+                // point, through the camera (#592).
+                if matches!(e.kind, anicraft_engine::doc::ElementKind::Symbol { .. } | anicraft_engine::doc::ElementKind::Group { .. }) {
+                    let at = e.pivot().map(|p| e.transform.apply(p)).filter(|p| p.is_finite()).unwrap_or_else(|| b.center());
+                    painter.circle_stroke(to_screen(v.apply(at)), DRAG_PIVOT_RADIUS, Stroke::new(1.0, T.ink));
+                }
+                continue;
+            }
             let q = [b.min, Vec2::new(b.max.x, b.min.y), b.max, Vec2::new(b.min.x, b.max.y)].map(|p| to_screen(v.apply(p)));
             painter.add(egui::Shape::closed_line(q.to_vec(), sel_stroke));
             continue;
