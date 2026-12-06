@@ -373,6 +373,56 @@ fn fallback_keeps_bold_and_italic_from_the_matched_family() {
     assert!(ethiopic_advance(&in_bold, 1) > ethiopic_advance(&only_in_reg, 1), "character present in Bold uses Bold; character only in Regular falls back to Regular");
 }
 
+/// Issue #754 (review): a Regular-only fallback character earlier in a styled run must not stop a
+/// later character covered by the matching styled face from using that styled face.
+#[test]
+fn fallback_style_does_not_depend_on_character_order() {
+    let lay_styled = |f: &Fonts, family: &str, text: &str, bold: bool, italic: bool| {
+        let runs = [Run { chars: usize::MAX, style: RunStyle { family: family.into(), size: 20.0, bold, italic, ..RunStyle::default() } }];
+        f.layout_rich(&RichText { text, runs: &runs, paragraphs: &[], width: None }, true).unwrap()
+    };
+    let adv = |l: &Layout, index: u32| l.glyphs.iter().find(|g| g.index == index).unwrap().advance;
+
+    // Regular has both \u{1230} and \u{120b}; Bold only has \u{120b}.
+    let partial_bold = || {
+        Fonts::from_faces([
+            testfont::styled_font("Test Latin", LATIN, 500, false, false),
+            testfont::styled_font("Test Latin", LATIN, 600, true, false),
+            testfont::styled_font("Partial Ethiopic", "\u{1230}\u{120b}", 500, false, false),
+            testfont::styled_font("Partial Ethiopic", "\u{120b}", 900, true, false),
+        ])
+    };
+    let reg_first = lay_styled(&partial_bold(), "Test Latin", "a\u{1230}\u{120b}", true, false);
+    let bold_first = lay_styled(&partial_bold(), "Test Latin", "a\u{120b}\u{1230}", true, false);
+    let explicit_bold = lay_styled(&partial_bold(), "Partial Ethiopic", "\u{120b}", true, false);
+    for l in [&reg_first, &bold_first] {
+        assert_eq!((l.missing, boxes(l), l.fallbacks.clone()), (0, 0, vec!["Partial Ethiopic".to_string()]));
+    }
+    assert_eq!(adv(&reg_first, 2), adv(&explicit_bold, 0), "bold-covered char gets Bold even after a Regular-only char");
+    assert_eq!(adv(&bold_first, 1), adv(&explicit_bold, 0), "bold-covered char gets Bold when it comes first");
+    assert!(adv(&reg_first, 2) > adv(&reg_first, 1), "Bold face is wider than Regular fallback");
+    assert_eq!(adv(&reg_first, 1), adv(&bold_first, 2), "Regular-only char keeps Regular in both orders");
+
+    // Same invariance for Italic and for partial style matches (Bold in a Bold Italic run).
+    let partial_italic = || {
+        Fonts::from_faces([
+            testfont::styled_font("Test Latin", LATIN, 500, false, false),
+            testfont::styled_font("Test Latin", LATIN, 550, false, true),
+            testfont::styled_font("Partial Ethiopic", "\u{1230}\u{120b}", 500, false, false),
+            testfont::styled_font("Partial Ethiopic", "\u{120b}", 750, false, true),
+        ])
+    };
+    let it_reg_first = lay_styled(&partial_italic(), "Test Latin", "a\u{1230}\u{120b}", false, true);
+    let it_first = lay_styled(&partial_italic(), "Test Latin", "a\u{120b}\u{1230}", false, true);
+    assert_eq!(adv(&it_reg_first, 2), adv(&it_first, 1), "italic-covered char gets Italic in both orders");
+    assert!(adv(&it_reg_first, 2) > adv(&it_reg_first, 1));
+
+    let bi_reg_first = lay_styled(&partial_bold(), "Test Latin", "a\u{1230}\u{120b}", true, true);
+    let bi_bold_first = lay_styled(&partial_bold(), "Test Latin", "a\u{120b}\u{1230}", true, true);
+    assert_eq!(adv(&bi_reg_first, 2), adv(&bi_bold_first, 1), "Bold beats Regular in a Bold Italic run in both orders");
+    assert!(adv(&bi_reg_first, 2) > adv(&bi_reg_first, 1));
+}
+
 /// From outside PR #40: a mark its letter's face lacks takes the letter along to a face with
 /// both, so the two are shaped together.
 #[test]

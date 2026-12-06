@@ -59,6 +59,9 @@ pub(crate) const MAX_WIDE_SEARCHES: usize = 16;
 /// Most answers of the wide search remembered.
 const MAX_REMEMBERED: usize = 4096;
 
+/// [`Fonts::style_rank`] for a face that matches both requested weight and slant.
+pub(crate) const EXACT_STYLE: u8 = 3;
+
 /// Whether a character is drawn: not a space, a line break or another control, and not an
 /// invisible format character (joiners, direction marks and embeddings, variation selectors,
 /// the byte-order mark, the soft hyphen, tags), which fonts often don't map and which draw as
@@ -191,6 +194,16 @@ impl Fonts {
     /// A face's family name.
     pub(crate) fn family_of(&self, id: fontdb::ID) -> String {
         self.db.face(id).and_then(|f| f.families.first().map(|(n, _)| n.clone())).unwrap_or_default()
+    }
+
+    /// How closely face `id` matches `bold` and `italic` ([`EXACT_STYLE`] when both match, `0`
+    /// when neither does; slant ranks above weight, as `fontdb::Database::query` does).
+    pub(crate) fn style_rank(&self, id: fontdb::ID, bold: bool, italic: bool) -> u8 {
+        self.db.face(id).map_or(0, |f| {
+            let bold_ok = (f.weight.0 >= 600) == bold;
+            let italic_ok = (f.style != fontdb::Style::Normal) == italic;
+            u8::from(italic_ok) * 2 + u8::from(bold_ok)
+        })
     }
 }
 
