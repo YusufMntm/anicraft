@@ -722,12 +722,11 @@ pub fn with_joins(dl: &DisplayList) -> std::borrow::Cow<'_, DisplayList> {
     let mut replace_path: Vec<Option<&Arc<Path>>> = vec![None; n];
     let mut skip = vec![false; n];
     let mut any = false;
-    // A join whose indices no longer name raw stroke runs of one layer (the list was filtered
-    // or rebuilt after evaluation without remapping them) is left out: its items draw as they are.
-    let raw_stroke = |i: usize| dl.items.get(i).filter(|it| it.merge && it.stroke.is_some() && it.fill.is_none());
+    // A join whose indices no longer name the raw stroke runs it was recorded for (the list was
+    // filtered or rebuilt after evaluation without remapping them) is left out: its items draw as
+    // they are.
     for j in &dl.stroke_joins {
-        let Some(first) = raw_stroke(j.at) else { continue };
-        if !j.replaces.contains(&j.at) || !j.replaces.iter().all(|&r| raw_stroke(r).is_some_and(|it| it.layer == first.layer)) {
+        if !j.matches_display(&dl.items) {
             continue;
         }
         any = true;
@@ -1131,6 +1130,29 @@ mod tests {
         assert!(matches!(drawn, std::borrow::Cow::Borrowed(_)), "a join naming a fill is left out");
         dl.items.truncate(1);
         assert!(matches!(with_joins(&dl), std::borrow::Cow::Borrowed(_)), "a join past the end is left out");
+    }
+
+    #[test]
+    fn with_joins_ignores_join_shifted_onto_other_strokes_after_removal() {
+        let black = anicraft_doc::Rgba::BLACK;
+        // Four raw strokes on the same layer and style: items 1 and 2 form a joined L-corner,
+        // flanked by standalone strokes 0 and 3. Removing item 0 without remapping shifts the
+        // recorded join [1, 2] onto two different raw strokes on the same layer.
+        let mut dl = raw_dl(vec![
+            raw_stroke_item("M 0 0 L 20 0", black, 10.0, Join::Miter),
+            raw_stroke_item("M 0 100 L 100 100", black, 10.0, Join::Miter),
+            raw_stroke_item("M 100 100 L 100 200", black, 10.0, Join::Miter),
+            raw_stroke_item("M 200 0 L 220 0", black, 10.0, Join::Miter),
+        ]);
+        assert_eq!(dl.stroke_joins.len(), 1);
+        assert_eq!(dl.stroke_joins[0].replaces, vec![1, 2]);
+        dl.items.remove(0);
+
+        let drawn = with_joins(&dl);
+        assert!(matches!(drawn, std::borrow::Cow::Borrowed(_)), "shifted join must not touch unrelated strokes");
+        let got_paths: Vec<&Path> = drawn.items.iter().map(|it| it.path.as_ref()).collect();
+        let want_paths: Vec<&Path> = dl.items.iter().map(|it| it.path.as_ref()).collect();
+        assert_eq!(got_paths, want_paths, "output equals the unjoined items");
     }
 
     #[test]

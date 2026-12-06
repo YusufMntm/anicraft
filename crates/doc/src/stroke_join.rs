@@ -10,7 +10,7 @@
 //! in [`anicraft_geom::morph`], capped at [`MAX_JOIN_EDGES`] edges per frame. Renderers, SVG,
 //! Lottie, HTML export and Convert Lines to Fills share this same core.
 
-use crate::{Cap, ColorTransform, DisplayItem, DisplayList, Element, ElementKind, Join, LayerId, Shape, Stroke};
+use crate::{Cap, ColorTransform, DisplayItem, DisplayList, Element, ElementId, ElementKind, Join, LayerId, Shape, Stroke};
 use anicraft_geom::morph::{EndpointGrid, chain_pieces_with_grid};
 use anicraft_geom::{Affine, Path, PathCmd};
 use std::borrow::Cow;
@@ -29,6 +29,23 @@ pub const MAX_JOIN_EDGES: usize = 50_000;
 /// not cost more than the joins it can stop.
 const MAX_GRID_STEPS_PER_EDGE: usize = 4;
 
+/// Identity of one raw stroke item at the time a [`StrokeJoin`] was recorded, so
+/// [`StrokeJoin::matches_display`] detects shifted or mutated display items.
+#[derive(Clone, Debug)]
+struct ReplacedItem {
+    element: ElementId,
+    transform: Affine,
+    path: Arc<Path>,
+}
+
+/// Recorded display-list identity of every item replaced by a [`StrokeJoin`].
+#[derive(Clone, Debug)]
+struct JoinTarget {
+    layer: LayerId,
+    style: StyleKey,
+    items: Vec<ReplacedItem>,
+}
+
 /// A joined outline recorded once for a group of contiguous opaque raw stroke runs of one style.
 ///
 /// Renderers and exporters draw `path` in place of `items[at]` (keeping that item's transform,
@@ -42,6 +59,34 @@ pub struct StrokeJoin {
     pub replaces: Vec<usize>,
     /// The chained outline, in `items[at].transform`'s local space.
     pub path: Arc<Path>,
+    /// Recorded display-list identities for `replaces` (`None` for element-only joins).
+    target: Option<JoinTarget>,
+}
+
+impl StrokeJoin {
+    /// Whether every index in `replaces` still names the same raw stroke run this join was
+    /// recorded for on `items`. Returns `false` if the list was filtered, reordered or mutated
+    /// without remapping its joins.
+    pub fn matches_display(&self, items: &[DisplayItem]) -> bool {
+        let Some(target) = &self.target else { return false };
+        if self.replaces.len() != target.items.len() || !self.replaces.contains(&self.at) {
+            return false;
+        }
+        let Some(first) = items.get(self.at) else { return false };
+        self.replaces.iter().zip(&target.items).all(|(&idx, expected)| {
+            let Some(it) = items.get(idx) else { return false };
+            if it.layer != target.layer
+                || it.element != expected.element
+                || it.clip != first.clip
+                || it.group != first.group
+                || it.transform != expected.transform
+                || !(Arc::ptr_eq(&it.path, &expected.path) || *it.path == *expected.path)
+            {
+                return false;
+            }
+            display_record(it).and_then(|r| r.joinable) == Some(target.style)
+        })
+    }
 }
 
 /// Canonical float bits for hashing/equality (`-0.0` normalised to `+0.0`).
@@ -295,7 +340,7 @@ fn plan_stroke_joins<S: Eq + Hash + Copy>(records: &[Option<StrokeRecord<'_, S>>
             let Some(rec) = records.get(at).and_then(Option::as_ref) else { continue };
             let Some(inv) = rec.transform.inverse() else { continue };
             let local_path = stage_path.transformed(&inv);
-            joins.push(StrokeJoin { at, replaces: members, path: Arc::new(local_path) });
+            joins.push(StrokeJoin { at, replaces: members, path: Arc::new(local_path), target: None });
         }
         if hit_cap {
             break;
@@ -333,7 +378,20 @@ pub fn record_display_joins(dl: &mut DisplayList) {
 /// [`record_display_joins`] with an explicit edge cap, returning the counted chaining work.
 pub fn record_display_joins_with_cap(dl: &mut DisplayList, max_edges: usize) -> usize {
     let records: Vec<Option<StrokeRecord<'_, DisplayScope>>> = dl.items.iter().map(display_record).collect();
-    let (joins, work) = plan_stroke_joins(&records, max_edges);
+    let (mut joins, work) = plan_stroke_joins(&records, max_edges);
+    for j in &mut joins {
+        let Some(first) = dl.items.get(j.at) else { continue };
+        let Some(style) = records.get(j.at).and_then(Option::as_ref).and_then(|r| r.joinable) else { continue };
+        let Some(items) = j
+            .replaces
+            .iter()
+            .map(|&r| dl.items.get(r).map(|it| ReplacedItem { element: it.element, transform: it.transform, path: it.path.clone() }))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        j.target = Some(JoinTarget { layer: first.layer, style, items });
+    }
     dl.stroke_joins = joins;
     work
 }

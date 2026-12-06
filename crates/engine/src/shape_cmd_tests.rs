@@ -342,6 +342,44 @@ fn lines_to_fills_chains_raw_miter_corner_to_miter_tip() {
 }
 
 #[test]
+fn lines_to_fills_join_keeps_entire_chain_when_outline_is_empty() {
+    // Two raw lines forming a corner whose stroke width is positive (so plan_element_joins
+    // chains them) yet subnormal enough that `hw = width * scale * 0.5` underflows to 0 and
+    // `stroke_outline` returns empty: converting must leave both runs untouched instead of
+    // deleting the taken run.
+    let mut s = blank(false);
+    let tiny = Stroke::new(Rgba::BLACK, f32::from_bits(1));
+    let id_a = ElementId(s.doc.alloc_id());
+    let id_b = ElementId(s.doc.alloc_id());
+    {
+        let kf = s.editable_keyframe().unwrap();
+        for (id, a, b) in [(id_a, Vec2::new(50.0, 50.0), Vec2::new(100.0, 50.0)), (id_b, Vec2::new(100.0, 50.0), Vec2::new(100.0, 100.0))] {
+            kf.elements.push(Arc::new(Element {
+                id,
+                name: String::new(),
+                transform: Affine::IDENTITY,
+                color: Default::default(),
+                kind: ElementKind::Shape(Shape { path: Arc::new(Path::line(a, b)), fill: None, stroke: Some(tiny.clone()), fill_rule: FillRule::NonZero, merge: true, warp: None, primitive: None }),
+            }));
+        }
+    }
+    assert_eq!(anicraft_doc::plan_element_joins(&s.visible_elements(), |_| true).len(), 1, "tiny-width pair is chained");
+    run(&mut s, "edit.select_all", json!({}));
+    assert!(s.execute("modify.lines_to_fills", &json!({})).is_err(), "empty-outline chain converts nothing");
+    let left: Vec<ElementId> = shapes(&s).iter().map(|(id, ..)| *id).collect();
+    assert_eq!(left, vec![id_a, id_b], "both runs stay intact when alone");
+
+    // Alongside a convertible line, only the convertible line turns into a fill; both tiny runs stay.
+    run(&mut s, "draw.line", json!({"x0": 200, "y0": 200, "x1": 300, "y1": 200, "stroke": "#000000", "stroke_width": 8, "object": true}));
+    run(&mut s, "edit.select_all", json!({}));
+    let v = run(&mut s, "modify.lines_to_fills", json!({}));
+    assert_eq!(v["converted"].as_u64(), Some(1), "only the normal line converts: {v}");
+    let after = shapes(&s);
+    assert!(after.iter().any(|(id, sh, _)| *id == id_a && sh.stroke.is_some()), "first run of chain kept");
+    assert!(after.iter().any(|(id, sh, _)| *id == id_b && sh.stroke.is_some()), "second run of chain kept");
+}
+
+#[test]
 fn an_object_keeps_its_fill_and_gets_the_outline_above_it() {
     let mut s = blank(true);
     let id = run(&mut s, "draw.rect", json!({"x": 100, "y": 100, "w": 100, "h": 60, "fill": "#3366ff", "stroke": "#000000", "stroke_width": 4, "join": "miter"}))["element"].as_u64().unwrap();

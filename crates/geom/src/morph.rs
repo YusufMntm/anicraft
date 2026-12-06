@@ -686,50 +686,74 @@ impl EndpointGrid {
     }
 
     /// Records the transformed start and end of every finite open subpath (with at least one
-    /// segment) in `p`. Closed subpaths have no open ends and are skipped.
+    /// segment) in `p`. Closed subpaths and subpaths containing a non-finite point are skipped.
     pub fn push_open_ends(&mut self, p: &Path, xf: &crate::Affine) {
-        let mut collected: Vec<(Vec2, Vec2)> = Vec::new();
         let mut start: Option<Vec2> = None;
         let mut last = xf.apply(Vec2::ZERO);
         let mut has_seg = false;
+        let mut bad = !last.is_finite();
         for cmd in &p.cmds {
             match *cmd {
                 PathCmd::MoveTo(q) => {
-                    if let Some(s) = start.take()
+                    if !bad
+                        && let Some(s) = start.take()
                         && has_seg
                     {
-                        collected.push((s, last));
+                        self.push(s);
+                        self.push(last);
                     }
                     let t = xf.apply(q);
-                    if !t.is_finite() {
-                        return;
+                    if t.is_finite() {
+                        start = Some(t);
+                        last = t;
+                        has_seg = false;
+                        bad = false;
+                    } else {
+                        start = None;
+                        has_seg = false;
+                        bad = true;
                     }
-                    start = Some(t);
-                    last = t;
-                    has_seg = false;
                 }
                 PathCmd::LineTo(q) => {
+                    if bad {
+                        continue;
+                    }
                     let t = xf.apply(q);
                     if !t.is_finite() {
-                        return;
+                        start = None;
+                        has_seg = false;
+                        bad = true;
+                        continue;
                     }
                     start.get_or_insert(last);
                     last = t;
                     has_seg = true;
                 }
                 PathCmd::QuadTo(c, q) => {
+                    if bad {
+                        continue;
+                    }
                     let (ct, qt) = (xf.apply(c), xf.apply(q));
                     if !(ct.is_finite() && qt.is_finite()) {
-                        return;
+                        start = None;
+                        has_seg = false;
+                        bad = true;
+                        continue;
                     }
                     start.get_or_insert(last);
                     last = qt;
                     has_seg = true;
                 }
                 PathCmd::CubicTo(c1, c2, q) => {
+                    if bad {
+                        continue;
+                    }
                     let (c1t, c2t, qt) = (xf.apply(c1), xf.apply(c2), xf.apply(q));
                     if !(c1t.is_finite() && c2t.is_finite() && qt.is_finite()) {
-                        return;
+                        start = None;
+                        has_seg = false;
+                        bad = true;
+                        continue;
                     }
                     start.get_or_insert(last);
                     last = qt;
@@ -743,14 +767,12 @@ impl EndpointGrid {
                 }
             }
         }
-        if let Some(s) = start
+        if !bad
+            && let Some(s) = start
             && has_seg
         {
-            collected.push((s, last));
-        }
-        for (s, e) in collected {
             self.push(s);
-            self.push(e);
+            self.push(last);
         }
     }
 
@@ -1318,5 +1340,37 @@ mod tests {
         // With a blocker at B, degree at B is 3 so the corner stays unjoined.
         let (blocked, _) = chain_counted_with(&p, &[b], 0.01);
         assert_eq!(subpaths(&blocked).len(), 2);
+    }
+
+    #[test]
+    fn push_open_ends_skips_non_finite_subpath_without_dropping_earlier_ones() {
+        // A path with a finite spur at (10, 0), a bad subpath containing NaN (and a trailing
+        // finite vertex at (40, 0)), a bad MoveTo(INFINITY), and a later finite spur at (10, 10).
+        let mut mixed = Path::default();
+        mixed.move_to(Vec2::new(10.0, 0.0)).line_to(Vec2::new(20.0, 0.0));
+        mixed.move_to(Vec2::new(30.0, 0.0)).line_to(Vec2::new(f32::NAN, 0.0)).line_to(Vec2::new(40.0, 0.0));
+        mixed.move_to(Vec2::new(f32::INFINITY, 0.0)).line_to(Vec2::new(50.0, 0.0));
+        mixed.move_to(Vec2::new(10.0, 10.0)).line_to(Vec2::new(20.0, 10.0));
+
+        let corner = |a: Vec2, b: Vec2, c: Vec2| [Path::line(a, b), Path::line(b, c)];
+        let c1 = corner(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, -10.0));
+        let c2 = corner(Vec2::new(0.0, 10.0), Vec2::new(10.0, 10.0), Vec2::new(10.0, 20.0));
+        let c3 = corner(Vec2::new(40.0, -10.0), Vec2::new(40.0, 0.0), Vec2::new(50.0, 0.0));
+        let pieces = [c1[0].clone(), c1[1].clone(), c2[0].clone(), c2[1].clone(), c3[0].clone(), c3[1].clone()];
+
+        let mut grid = EndpointGrid::new(0.01);
+        for piece in &pieces {
+            grid.push_open_ends(piece, &crate::Affine::IDENTITY);
+        }
+        grid.push_open_ends(&mixed, &crate::Affine::IDENTITY);
+
+        let (chained, _) = chain_pieces_with_grid(&pieces, &grid, 0.01);
+        let joined_tags: Vec<Vec<usize>> = chained.into_iter().filter(|(_, tags)| tags.len() >= 2).map(|(_, mut tags)| {
+            tags.sort_unstable();
+            tags
+        }).collect();
+        // Corners at (10, 0) [0, 1] and (10, 10) [2, 3] are blocked by the finite subpaths;
+        // corner at (40, 0) [4, 5] still joins because the NaN subpath was skipped cleanly.
+        assert_eq!(joined_tags, vec![vec![4, 5]]);
     }
 }

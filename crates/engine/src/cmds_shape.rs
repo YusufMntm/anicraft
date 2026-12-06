@@ -252,21 +252,28 @@ fn lines_to_fills(s: &mut Session, p: &Value) -> Result<Value> {
         None => s.selection.on(s.layer),
     };
     let shown = s.visible_elements();
-    let mut chained: std::collections::HashMap<ElementId, Option<Arc<Path>>> = std::collections::HashMap::new();
+    enum ChainRole {
+        Head(Arc<Path>),
+        Taken(ElementId),
+    }
+    let mut chained: std::collections::HashMap<ElementId, ChainRole> = std::collections::HashMap::new();
     for j in anicraft_doc::plan_element_joins(&shown, |el| ids.contains(&el.id) && matches!(&el.kind, ElementKind::Shape(sh) if sh.warp.is_none())) {
-        for r in &j.replaces {
-            if let Some(el) = shown.get(*r) {
-                chained.insert(el.id, (*r == j.at).then(|| j.path.clone()));
+        let Some(head) = shown.get(j.at).map(|el| el.id) else { continue };
+        for &r in &j.replaces {
+            if let Some(el) = shown.get(r) {
+                let role = if r == j.at { ChainRole::Head(j.path.clone()) } else { ChainRole::Taken(head) };
+                chained.insert(el.id, role);
             }
         }
     }
     let mut budget = MAX_OUTLINES;
+    let mut converted_chains: std::collections::HashSet<ElementId> = std::collections::HashSet::new();
     let (converted, made) = rewrite(s, p, "the selection has no lines to convert (select shapes with a stroke)", |el, sh, inv| {
         let Some(st) = &sh.stroke else { return Ok(None) };
         let path = match chained.get(&el.id) {
-            Some(Some(whole)) => whole,
-            // Drawn by the chain's first run.
-            Some(None) => return Ok(Some(Vec::new())),
+            Some(ChainRole::Head(whole)) => whole,
+            // Drawn by the chain's first run; if that run produced no outline, leave this run untouched too.
+            Some(ChainRole::Taken(head)) => return Ok(converted_chains.contains(head).then(Vec::new)),
             None => &sh.path,
         };
         budget = budget.checked_sub(1).ok_or_else(|| EngineError::State(format!("that is more than {MAX_OUTLINES} lines at once. Convert them a part at a time")))?;
@@ -274,6 +281,9 @@ fn lines_to_fills(s: &mut Session, p: &Value) -> Result<Value> {
         if outline.is_empty() {
             // A line that draws nothing (no width) has no outline to keep.
             return Ok(None);
+        }
+        if matches!(chained.get(&el.id), Some(ChainRole::Head(_))) {
+            converted_chains.insert(el.id);
         }
         let fill = Shape { path: Arc::new(outline.transformed(inv)), fill: Some(Paint::Solid(st.color)), stroke: None, fill_rule: FillRule::EvenOdd, merge: sh.merge, warp: None, primitive: None };
         Ok(Some(match &sh.fill {
