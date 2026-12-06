@@ -12,7 +12,7 @@
 //! One run in one paragraph lays out exactly as [`crate::Fonts::layout`] always has: the same
 //! outline, box, lines and carets.
 
-use crate::fallback::{Coverage, EXACT_STYLE, MAX_FALLBACK_FACES, MAX_WIDE_SEARCHES, needs_glyph, pick_face};
+use crate::fallback::{Coverage, EXACT_STYLE, MAX_FALLBACK_FACES, MAX_STYLE_SEARCHES, MAX_WIDE_SEARCHES, needs_glyph, pick_face};
 use crate::lines::{Cluster, Scripts, break_lines, place, stops};
 use crate::{Align, CaretBox, CaretLine, Fonts, Layout, MAX_CHARS, Pen, PlacedGlyph, TextError};
 use anicraft_geom::{Path, PathCmd, Vec2};
@@ -471,9 +471,11 @@ impl Fonts {
             // `fallback_list` (wide-search additions follow them, highest `style_rank` first).
             let mut lists: HashMap<(bool, bool), (Vec<fontdb::ID>, usize)> = HashMap::new();
             // Completed wide-search probes within this layout, keyed by `(char, bold, italic)`,
-            // so repeating an already-resolved character doesn't spend more of `MAX_WIDE_SEARCHES`.
+            // so repeating an already-resolved character doesn't spend more of `MAX_WIDE_SEARCHES`
+            // or `MAX_STYLE_SEARCHES`.
             let mut probed: HashMap<(char, bool, bool), Option<fontdb::ID>> = HashMap::new();
             let mut searches = 0usize;
+            let mut style_searches = 0usize;
             for (si, seg) in segs.iter().enumerate() {
                 let Some(list) = shaped.get(si).filter(|l| l.iter().any(|g| g.notdef)) else { continue };
                 let Some((_, _, st)) = runs.get(seg.run) else { continue };
@@ -496,12 +498,13 @@ impl Fonts {
                         // doesn't match the run's: search installed faces for a better match.
                         let picked_id = pick.and_then(|f| candidates.get(f).copied());
                         let mismatched_wide = pick.is_some_and(|f| f >= *listed) && picked_id.is_some_and(|id| self.style_rank(id, st.bold, st.italic) < EXACT_STYLE);
-                        let probe = lacks(picked_id, &mut cover).or_else(|| mismatched_wide.then(|| lacks(None, &mut cover)).flatten());
-                        if let Some(c) = probe {
+                        let probe = lacks(picked_id, &mut cover).map(|c| (c, false)).or_else(|| mismatched_wide.then(|| lacks(None, &mut cover)).flatten().map(|c| (c, true)));
+                        if let Some((c, style_only)) = probe {
+                            let (budget, limit) = if style_only { (&mut style_searches, MAX_STYLE_SEARCHES) } else { (&mut searches, MAX_WIDE_SEARCHES) };
                             let styled = if let Some(&found) = probed.get(&(c, st.bold, st.italic)) {
                                 Some(found)
-                            } else if searches < MAX_WIDE_SEARCHES {
-                                searches += 1;
+                            } else if *budget < limit {
+                                *budget += 1;
                                 let found = self.any_face_with(c, st.bold, st.italic);
                                 probed.insert((c, st.bold, st.italic), found);
                                 Some(found)

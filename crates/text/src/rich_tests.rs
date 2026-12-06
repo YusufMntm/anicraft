@@ -449,6 +449,49 @@ fn repeated_fallback_character_does_not_exhaust_wide_search_budget() {
     assert_eq!(last_adv, explicit_bold, "later character still discovers its styled fallback face");
 }
 
+/// Issue #754 (review): style-upgrade probes for distinct characters already covered by a
+/// Regular wide-search face must not exhaust `MAX_WIDE_SEARCHES` and starve later uncovered
+/// characters from discovering another fallback family.
+#[test]
+fn distinct_style_upgrade_probes_do_not_exhaust_coverage_search_budget() {
+    let lay_bold = |f: &Fonts, family: &str, text: &str| {
+        let runs = [Run { chars: usize::MAX, style: RunStyle { family: family.into(), size: 20.0, bold: true, ..RunStyle::default() } }];
+        f.layout_rich(&RichText { text, runs: &runs, paragraphs: &[], width: None }, true).unwrap()
+    };
+    let a_chars: String = ('\u{1200}'..='\u{120F}').collect();
+    assert_eq!(a_chars.chars().count(), MAX_WIDE_SEARCHES);
+    let f = Fonts::from_faces([
+        testfont::styled_font("Test Latin", LATIN, 500, false, false),
+        testfont::styled_font("Test Latin", LATIN, 600, true, false),
+        testfont::styled_font("A Regular", &a_chars, 500, false, false),
+        testfont::styled_font("B Fallback", "\u{1230}", 550, false, false),
+        testfont::styled_font("B Fallback", "\u{1230}", 950, true, false),
+    ]);
+    let text = format!("a{a_chars}\u{1230}");
+    let l = lay_bold(&f, "Test Latin", &text);
+    assert_eq!((l.missing, boxes(&l), l.fallbacks.clone()), (0, 0, vec!["A Regular".to_string(), "B Fallback".to_string()]));
+    let last_index = (1 + a_chars.chars().count()) as u32;
+    let last_adv = l.glyphs.iter().find(|g| g.index == last_index).unwrap().advance;
+    let explicit_b = lay_bold(&f, "B Fallback", "\u{1230}").glyphs[0].advance;
+    assert_eq!(last_adv, explicit_b, "U+1230 is drawn from unlisted family B");
+
+    // Even when distinct characters exhaust `MAX_STYLE_SEARCHES`, coverage discovery still runs.
+    let more_a: String = (0..=MAX_STYLE_SEARCHES + 2).filter_map(|i| char::from_u32(0x1200 + i as u32)).collect();
+    let f_many = Fonts::from_faces([
+        testfont::styled_font("Test Latin", LATIN, 500, false, false),
+        testfont::styled_font("Test Latin", LATIN, 600, true, false),
+        testfont::styled_font("A Regular", &more_a, 500, false, false),
+        testfont::styled_font("B Fallback", "\u{1230}", 550, false, false),
+        testfont::styled_font("B Fallback", "\u{1230}", 950, true, false),
+    ]);
+    let text_many = format!("a{more_a}\u{1230}");
+    let l_many = lay_bold(&f_many, "Test Latin", &text_many);
+    assert_eq!((l_many.missing, boxes(&l_many), l_many.fallbacks.clone()), (0, 0, vec!["A Regular".to_string(), "B Fallback".to_string()]));
+    let many_last_index = (1 + more_a.chars().count()) as u32;
+    let many_last_adv = l_many.glyphs.iter().find(|g| g.index == many_last_index).unwrap().advance;
+    assert_eq!(many_last_adv, explicit_b, "U+1230 is still drawn from B after style-upgrade budget is spent");
+}
+
 /// Issue #754 (review): when a styled wide-search face lacks part of a combining-mark cluster,
 /// a Regular face that covers the whole cluster is used instead of drawing the mark as missing,
 /// while a styled face that covers the whole cluster remains the first choice.

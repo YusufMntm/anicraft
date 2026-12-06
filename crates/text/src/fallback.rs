@@ -52,9 +52,15 @@ pub const FALLBACK_FAMILIES: &[&str] = &[
 /// Most fallback faces one block draws with; clusters past it stay in their run's face.
 pub const MAX_FALLBACK_FACES: usize = 16;
 
-/// Most characters one layout searches every installed face for (after the list): each search
-/// opens up to [`crate::MAX_FALLBACK_SEARCH`] faces once, and its answer is remembered.
+/// Most uncovered characters one layout searches every installed face for (after the list):
+/// each search opens up to [`crate::MAX_FALLBACK_SEARCH`] faces once, and its answer is
+/// remembered.
 pub(crate) const MAX_WIDE_SEARCHES: usize = 16;
+
+/// Most style-upgrade wide searches one layout runs for characters already covered by a
+/// wide-search face of another weight or slant, bounded separately from [`MAX_WIDE_SEARCHES`]
+/// so style upgrades cannot starve coverage discovery for later uncovered characters.
+pub(crate) const MAX_STYLE_SEARCHES: usize = 16;
 
 /// Most answers of the wide search remembered.
 const MAX_REMEMBERED: usize = 4096;
