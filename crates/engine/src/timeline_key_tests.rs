@@ -360,3 +360,29 @@ fn auto_keyframe_edge_cases_past_end_locked_hidden_and_tweens() {
     assert_eq!(s.timeline().layer(er).unwrap().keyframe_at(0).unwrap().elements.len(), 1);
     assert!(s.timeline().layer(er).unwrap().keyframe_at(6).unwrap().elements.is_empty());
 }
+
+/// erase_all inside a classic tween clears only the playhead frame, with Auto Keyframe off too,
+/// never the tween's starting keyframe.
+#[test]
+fn erase_all_inside_a_classic_tween_keeps_the_tweens_start() {
+    for auto in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "timeline.toggle_auto_keyframe", json!({"on": auto}));
+        let l = layer_with(&mut s, &[(0, 12)]);
+        s.layer = l;
+        run(&mut s, "timeline.goto", json!({"frame": 0}));
+        run(&mut s, "draw.rect", json!({"x": 0, "y": 0, "w": 20, "h": 20, "object": true}));
+        run(&mut s, "timeline.goto", json!({"frame": 10}));
+        run(&mut s, "timeline.insert_keyframe", json!({}));
+        run(&mut s, "timeline.goto", json!({"frame": 0}));
+        run(&mut s, "timeline.create_tween", json!({"easing": "Linear"}));
+        assert!(s.timeline().layer(l).unwrap().keyframe_at(5).unwrap().tween.is_some());
+        run(&mut s, "timeline.goto", json!({"frame": 5}));
+        run(&mut s, "draw.erase_all", json!({}));
+        let layer = s.timeline().layer(l).unwrap();
+        assert_eq!(layer.keyframe_at(0).unwrap().elements.len(), 1, "auto {auto}: the tween's start keeps its artwork");
+        assert_eq!(layer.keyframe_at(5).unwrap().start, 5, "auto {auto}: the playhead frame was keyed");
+        assert!(layer.keyframe_at(5).unwrap().elements.is_empty());
+        assert_eq!(layer.keyframe_at(10).unwrap().elements.len(), 1);
+    }
+}

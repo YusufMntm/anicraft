@@ -322,7 +322,9 @@ fn erase_all(s: &mut Session, _: &Value) -> Result<Value> {
     let mut erased = 0;
     for (id, _) in &layers {
         let Some(layer) = crate::editing::edited_mut(&mut s.doc, scene, &s.editing).ok().and_then(|tl| tl.layer_mut(*id)) else { continue };
-        if auto_key && layer.keyframe_at(frame).is_some_and(|k| !k.elements.is_empty() && k.start != frame && k.motion.is_none() && k.tween.is_none()) {
+        // Key the playhead frame first, as other artwork edits do (`editable_keyframe_in`): a held frame with
+        // Auto Keyframe on, and a classic/shape tween frame always, so clearing it never clears the span's start.
+        if layer.keyframe_at(frame).is_some_and(|k| !k.elements.is_empty() && k.start != frame && k.motion.is_none() && (k.tween.is_some() || auto_key)) {
             crate::cmds_timeline::insert_keyframe_at(layer, frame, true)?;
         }
         let Some(i) = layer.keyframe_index_at(frame) else { continue };
