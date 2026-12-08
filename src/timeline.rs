@@ -1840,7 +1840,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let undo_area = Rect::from_min_max(bar.left_top(), pos2(bar.left() + UNDO_W, bar.bottom()));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(undo_area.shrink2(vec2(6.0, 4.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
         child.spacing_mut().item_spacing.x = 2.0;
-        for (id, icon, enabled) in [("edit.undo", Icon::Undo, app.s.can_undo()), ("edit.redo", Icon::Redo, app.s.can_redo())] {
+        for (id, icon, enabled) in [("edit.undo", Icon::Undo, menus::enabled(app, "edit.undo")), ("edit.redo", Icon::Redo, menus::enabled(app, "edit.redo"))] {
             let tip = a11y::with_key(&menus::cmd_label(app, id), app.keymap.primary(id));
             if footer_button(&mut child, icon, &tip, enabled) {
                 app.invoke(id);
