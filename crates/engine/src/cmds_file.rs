@@ -966,6 +966,10 @@ fn export_video(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let log = messages.join().unwrap_or_default();
+    // A cancel that came after the last frame was sent still wins: the existing file stays.
+    if failure.is_none() && job.is_some_and(|j| j.cancelled()) {
+        failure = Some(EngineError::Cancelled);
+    }
     if let Some(e) = failure {
         let _ = crate::vfs::remove_file(&tmp);
         return Err(e);
