@@ -459,7 +459,10 @@ first play.
 
 * **File › Export › Export Audio…** writes the soundtrack as a WAV file.
 * **Export Video…** includes the soundtrack.
-* The HTML canvas page plays the sounds, with their envelopes, volumes and in and out points.
+* The HTML canvas page plays the sounds, with their envelopes, volumes and in and out points. A WAV
+  in another format than plain PCM (ADPCM, or more than two channels) is turned into 16-bit stereo or
+  mono PCM for the page: ADPCM sounds come out about four times larger, and a surround sound keeps only
+  its front left and right channels. The document keeps the sound as you imported it.
 
 Lottie animations carry no sound. See [Exporting and Publish](exporting-and-publish.md).
 
