@@ -149,8 +149,9 @@ Preferences.
   default; 0 means by time only). Copies are written in the background, so drawing never waits.
 * **Files › Session**: **Reopen the last session's documents at launch** (off by default). When
   turned on, starting AniCraft without a file reopens the saved documents that were open last time
-  in their tab order and returns to the active tab. Untitled documents are skipped, and missing or
-  unreadable files are skipped with a notice in the status bar.
+  in their tab order and returns to the active tab; the list of open documents is kept only while
+  the option is on. Untitled documents are skipped, and missing or unreadable files are skipped
+  with a notice in the status bar.
 * **Safety › Confirmations**: if you ticked "Don't ask again this session" in a confirmation,
   **Show all again** brings those questions back.
 

@@ -750,24 +750,28 @@ pub fn session_docs(app: &App) -> crate::prefs::SessionDocs {
     crate::prefs::SessionDocs { paths, active }.sanitized()
 }
 
-/// Keeps the open saved documents in the preferences, saving only when the list or active tab
-/// actually changed (never per frame, never in screenshot mode or a browser, and never mid-reopen).
-pub fn remember_session(app: &mut App) {
+/// Keeps the open saved documents in the preferences while `reopen_last_session` is on, saving
+/// only when the list or active tab actually changed (never per frame, never in screenshot mode
+/// or a browser, and never mid-reopen). While the preference is off, nothing is recorded, and any
+/// paths still stored from earlier are cleared once. Returns `true` when `prefs.save()` was run.
+pub fn remember_session(app: &mut App) -> bool {
     if platform::WEB || app.tabs.reopening {
-        return;
+        return false;
     }
-    let current = session_docs(app);
+    let current = if app.prefs.reopen_last_session { session_docs(app) } else { crate::prefs::SessionDocs::default() };
     if current == app.prefs.last_session {
-        return;
+        return false;
     }
     let previous = std::mem::replace(&mut app.prefs.last_session, current);
-    if app.shot.is_none()
-        && let Err(e) = app.prefs.save()
-    {
-        // Not written: the next change (or quitting) tries again instead of seeing it as saved.
-        app.prefs.last_session = previous;
-        app.status_err(tr!("Could not save preferences: {e}", e = e));
+    if app.shot.is_none() {
+        if let Err(e) = app.prefs.save() {
+            // Not written: the next change (or quitting) tries again instead of seeing it as saved.
+            app.prefs.last_session = previous;
+            app.status_err(tr!("Could not save preferences: {e}", e = e));
+        }
+        return true;
     }
+    false
 }
 
 /// What reopening the last session's documents at launch did (P-050).

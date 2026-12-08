@@ -1441,9 +1441,12 @@ impl App {
         if p == self.prefs {
             return;
         }
+        let reopen_changed = p.reopen_last_session != self.prefs.reopen_last_session;
         self.prefs = p;
         self.apply_prefs(ctx);
-        if self.shot.is_none()
+        let saved = reopen_changed && crate::tabs::remember_session(self);
+        if !saved
+            && self.shot.is_none()
             && let Err(e) = self.prefs.save()
         {
             self.status_err(tr!("Could not save preferences: {e}", e = e));

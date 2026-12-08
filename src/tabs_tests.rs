@@ -621,6 +621,7 @@ impl Drop for IsolatedProfile {
 fn remembered_session_skips_untitled_tabs_and_follows_open_save_switch_and_close() {
     let profile = IsolatedProfile::new("track");
     let doc_c = profile.save_doc("c.anicraft", 900);
+    crate::prefs::Prefs { reopen_last_session: true, ..Default::default() }.save().unwrap();
     let (ctx, mut app) = profile.launch_app(Session::new(anicraft_engine::doc::sample::demo()), None);
 
     // Untitled tabs are never recorded.
@@ -798,5 +799,106 @@ fn reopen_on_launch_is_skipped_when_disabled_or_cli_file_or_automation_or_screen
     assert_eq!(r.opened, 0);
     assert_eq!(app.tabs.len(), 1);
     assert!(app.s.path.is_none());
+    finish_all(&mut app, true);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn remember_session_does_nothing_while_preference_is_off() {
+    let profile = IsolatedProfile::new("pref_off");
+    let doc_a = profile.save_doc("a.anicraft", 640);
+    let doc_b = profile.save_doc("b.anicraft", 800);
+    let (ctx, mut app) = profile.launch_app(Session::new(anicraft_engine::doc::sample::demo()), None);
+    let prefs_file = profile.config.join("prefs.json");
+
+    // Opening saved documents while the preference is off leaves last_session empty and writes no prefs.json.
+    app.request("file.open", json!({"path": doc_a.display().to_string()}));
+    app.request("file.open", json!({"path": doc_b.display().to_string()}));
+    assert!(!app.prefs.reopen_last_session);
+    assert!(app.prefs.last_session.is_empty());
+    assert!(!prefs_file.exists(), "opening saved documents must not write prefs.json from remember_session while off");
+
+    // Let per-frame sync (such as recent files) settle, then verify switching and closing write nothing.
+    settle(&ctx, &mut app);
+    assert!(crate::prefs::Prefs::load().last_session.is_empty());
+    let _ = std::fs::remove_file(&prefs_file);
+    assert!(activate(&mut app, 0));
+    close_active(&mut app);
+    settle(&ctx, &mut app);
+    close_all(&mut app);
+    settle(&ctx, &mut app);
+    assert!(app.prefs.last_session.is_empty());
+    assert!(!prefs_file.exists(), "remember_session must not write prefs.json while the preference is off");
+
+    finish_all(&mut app, true);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn remember_session_clears_stale_last_session_once_when_preference_is_off() {
+    let profile = IsolatedProfile::new("stale_off");
+    let doc_a = profile.save_doc("a.anicraft", 640);
+    let doc_b = profile.save_doc("b.anicraft", 800);
+
+    // An older prefs.json left paths behind even though the preference is off.
+    crate::prefs::Prefs {
+        reopen_last_session: false,
+        last_session: crate::prefs::SessionDocs { paths: vec![doc_a.clone(), doc_b.clone()], active: Some(1) },
+        ..Default::default()
+    }
+    .save()
+    .unwrap();
+
+    // Launch with a saved document open so a non-empty snapshot exists if the guard is missing.
+    let mut session = Session::default();
+    session.execute("file.open", &json!({"path": doc_a.display().to_string()})).unwrap();
+    let (_ctx, mut app) = profile.launch_app(session, None);
+    app.tabs.keep_first();
+    assert!(!app.prefs.reopen_last_session);
+    assert_eq!(app.prefs.last_session.paths, vec![doc_a, doc_b]);
+
+    remember_session(&mut app);
+    assert!(app.prefs.last_session.is_empty());
+    assert!(crate::prefs::Prefs::load().last_session.is_empty());
+
+    // Subsequent calls do not rewrite prefs.json once cleared.
+    let prefs_file = profile.config.join("prefs.json");
+    std::fs::remove_file(&prefs_file).unwrap();
+    remember_session(&mut app);
+    assert!(!prefs_file.exists(), "clearing stale last_session writes only once");
+
+    finish_all(&mut app, true);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn toggling_reopen_last_session_records_and_clears_immediately() {
+    let profile = IsolatedProfile::new("toggle");
+    let doc_a = profile.save_doc("a.anicraft", 640);
+    let doc_b = profile.save_doc("b.anicraft", 800);
+    let (ctx, mut app) = profile.launch_app(Session::new(anicraft_engine::doc::sample::demo()), None);
+
+    app.request("file.open", json!({"path": doc_a.display().to_string()}));
+    app.request("file.open", json!({"path": doc_b.display().to_string()}));
+    assert!(activate(&mut app, 0));
+    assert!(app.prefs.last_session.is_empty());
+
+    // Switching the preference on through set_prefs (the Preferences dialog's path) snapshots immediately.
+    app.set_prefs(&ctx, crate::prefs::Prefs { reopen_last_session: true, ..app.prefs.clone() });
+    assert!(app.prefs.reopen_last_session);
+    assert_eq!(app.prefs.last_session.paths, vec![doc_a, doc_b]);
+    assert_eq!(app.prefs.last_session.active, Some(0));
+    let on_disk = crate::prefs::Prefs::load();
+    assert!(on_disk.reopen_last_session);
+    assert_eq!(on_disk.last_session, app.prefs.last_session);
+
+    // Switching it back off through the same path clears the stored session immediately.
+    app.set_prefs(&ctx, crate::prefs::Prefs { reopen_last_session: false, ..app.prefs.clone() });
+    assert!(!app.prefs.reopen_last_session);
+    assert!(app.prefs.last_session.is_empty());
+    let on_disk = crate::prefs::Prefs::load();
+    assert!(!on_disk.reopen_last_session);
+    assert!(on_disk.last_session.is_empty());
+
     finish_all(&mut app, true);
 }
