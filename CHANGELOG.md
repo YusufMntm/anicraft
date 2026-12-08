@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+* **A failed or cancelled video export now leaves an existing file in place.** `file.export_video`
+  writes to a sibling temporary file and moves it into place only after ffmpeg succeeds, removing
+  the temporary file on failure or cancel.
 * **Array panel** (Window › Array): preview and commit Linear, Grid, and Radial
   layouts, including Circle and Spiral. Property stops and easing vary transforms,
   colour effects, and filters across instances. Spatial output can give each
