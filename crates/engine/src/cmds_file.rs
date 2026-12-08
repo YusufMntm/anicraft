@@ -817,16 +817,14 @@ pub(crate) enum VideoFormat {
 impl VideoFormat {
     /// Picks the video format for `path`, refusing `background: false` on containers that do not
     /// carry alpha here (only `.webm` with VP9 keeps an alpha channel, #753).
-    pub(crate) fn for_path(path: &std::path::Path, background: bool) -> Result<(VideoFormat, &'static str)> {
+    pub(crate) fn for_path(path: &std::path::Path, background: bool) -> Result<VideoFormat> {
         let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
         match ext.as_deref() {
-            Some("webm") => Ok((VideoFormat::Webm, "webm")),
+            Some("webm") => Ok(VideoFormat::Webm),
             Some("mp4" | "m4v" | "mov") if !background => {
                 Err(EngineError::Param("transparent video (background: false) needs .webm; MP4 and MOV do not keep alpha".into()))
             }
-            Some("mp4") => Ok((VideoFormat::Mp4, "mp4")),
-            Some("m4v") => Ok((VideoFormat::Mp4, "m4v")),
-            Some("mov") => Ok((VideoFormat::Mp4, "mov")),
+            Some("mp4" | "m4v" | "mov") => Ok(VideoFormat::Mp4),
             _ => Err(EngineError::Param("video goes to .mp4 or .webm".into())),
         }
     }
@@ -896,7 +894,7 @@ fn export_video(s: &mut Session, p: &Value) -> Result<Value> {
     // ffmpeg writes the file, not `vfs`: the automation roots are asked here (ADR 0124).
     let path = crate::access::for_program(&path, crate::access::Access::Write)?;
     let background = opt_bool(p, "background")?.unwrap_or(true);
-    let (format, ext) = VideoFormat::for_path(&path, background)?;
+    let format = VideoFormat::for_path(&path, background)?;
     let last = s.doc.frame_count().saturating_sub(1);
     let from = opt_u32(p, "from")?.unwrap_or(0).min(last);
     let to = opt_u32(p, "to")?.unwrap_or(last).min(last);
@@ -908,16 +906,10 @@ fn export_video(s: &mut Session, p: &Value) -> Result<Value> {
         view.background = None;
     }
     let (w, h, fps) = (view.width, view.height, s.doc.stage.fps);
-    let want_audio = opt_bool(p, "audio")?.unwrap_or(true);
     let program = ffmpeg_program(p)?;
-    // Write to a sibling temporary file with the same extension, then rename into place on
-    // success, so a failure or cancel never destroys an existing output file.
-    let tmp_name = format!(".anicraft-video-{}-{}.{ext}", std::process::id(), crate::vfs::random_suffix());
-    let tmp = path.parent().map_or_else(|| PathBuf::from(&tmp_name), |d| d.join(&tmp_name));
-    let tmp = crate::access::for_program(&tmp, crate::access::Access::Write)?;
     // The soundtrack (when the movie has sounds) goes to ffmpeg as a WAV beside the frames.
-    let track = if want_audio && anicraft_doc::sound::has_sounds(&s.doc) { Some(crate::cmds_sound::temp_track(s, from, to)?) } else { None };
-    let args = video_export_args(format, w, h, fps, background, track.as_ref().map(|t| t.0.as_path()), &tmp);
+    let track = if opt_bool(p, "audio")?.unwrap_or(true) && anicraft_doc::sound::has_sounds(&s.doc) { Some(crate::cmds_sound::temp_track(s, from, to)?) } else { None };
+    let args = video_export_args(format, w, h, fps, background, track.as_ref().map(|t| t.0.as_path()), &path);
     let mut child = std::process::Command::new(&program)
         .args(&args)
         .stdin(std::process::Stdio::piped())
@@ -966,23 +958,20 @@ fn export_video(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if matches!(failure, Some(EngineError::Cancelled)) {
-        // Cancelled while publishing: ffmpeg stops, and its unfinished temp file goes.
+        // Cancelled while publishing: ffmpeg stops, and its unfinished file goes.
         let _ = child.kill();
     }
     let status = child.wait()?;
     let log = messages.join().unwrap_or_default();
     if let Some(e) = failure {
-        let _ = crate::vfs::remove_file(&tmp);
+        if matches!(e, EngineError::Cancelled) {
+            let _ = crate::vfs::remove_file(&path);
+        }
         return Err(e);
     }
     if !status.success() || written != to - from + 1 {
-        let _ = crate::vfs::remove_file(&tmp);
         let tail: Vec<&str> = log.lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
         return Err(EngineError::Format(format!("ffmpeg could not make the video ({status}): {}", if tail.is_empty() { "no message".to_string() } else { tail.join(" | ") })));
-    }
-    if let Err(e) = crate::vfs::rename(&tmp, &path) {
-        let _ = crate::vfs::remove_file(&tmp);
-        return Err(e.into());
     }
     let bytes = crate::vfs::len(&path).unwrap_or(0);
     Ok(cut.noted(json!({"written": path.display().to_string(), "frames": written, "bytes": bytes, "width": w, "height": h, "fps": fps, "audio": track.is_some()})))

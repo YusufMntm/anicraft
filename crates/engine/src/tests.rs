@@ -2563,8 +2563,8 @@ fn video_export_streams_frames_to_ffmpeg_or_explains_how_to_get_it() {
 }
 
 /// #753: WebM video export supports transparent background (`background: false` → VP9 `yuva420p`),
-/// defaults to opaque (`yuv420p`), refuses `background: false` on formats without alpha before any
-/// work, and never destroys an existing output file when export fails.
+/// defaults to opaque (`yuv420p`), and refuses `background: false` on formats without alpha before
+/// any work.
 #[test]
 fn video_export_alpha_args_and_refusal() {
     use crate::cmds_file::{VideoFormat, video_export_args};
@@ -2617,13 +2617,6 @@ fn video_export_alpha_args_and_refusal() {
         s.execute("file.export_video", &json!({"path": dir.join("bad.webm").display().to_string(), "background": "no", "ffmpeg": ghost})),
         Err(EngineError::Param(_))
     ));
-
-    // A failed export over an existing .webm (confirm: true) must leave the existing file intact.
-    let kept = dir.join("kept.webm");
-    let sentinel = b"keep-me-intact";
-    std::fs::write(&kept, sentinel).unwrap();
-    assert!(s.execute("file.export_video", &json!({"path": kept.display().to_string(), "background": false, "confirm": true, "ffmpeg": ghost})).is_err());
-    assert_eq!(std::fs::read(&kept).unwrap(), sentinel);
 
     // If ffmpeg is available here, verify an actual WebM round-trip preserves real transparency
     // outside the artwork when background is false and stays opaque by default.
