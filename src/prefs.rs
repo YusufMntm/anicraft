@@ -241,8 +241,10 @@ impl SessionDocs {
         self.paths.is_empty()
     }
 
-    /// Drops empty, overlong and duplicate paths, caps at `tabs::MAX_TABS`, and remaps `active`
-    /// so a hand-edited preferences file never keeps invalid indices.
+    /// Drops empty, overlong and exactly repeated paths, caps at `tabs::MAX_TABS`, and remaps `active`
+    /// so a hand-edited preferences file never keeps invalid indices. Paths that differ only in case
+    /// are both kept: on a case-sensitive volume they are different documents, and reopening
+    /// compares canonical paths anyway.
     pub fn sanitized(self) -> SessionDocs {
         let mut paths: Vec<std::path::PathBuf> = Vec::new();
         let mut active = None;
@@ -250,7 +252,7 @@ impl SessionDocs {
             if path.as_os_str().is_empty() || path.as_os_str().len() > MAX_SESSION_PATH_BYTES {
                 continue;
             }
-            if let Some(existing) = paths.iter().position(|p| anicraft_engine::cmds_recent::same_file(p, &path)) {
+            if let Some(existing) = paths.iter().position(|p| *p == path) {
                 if self.active == Some(i) {
                     active = Some(existing);
                 }
@@ -792,6 +794,11 @@ mod tests {
         assert!(edited.reopen_last_session);
         assert_eq!(edited.last_session.paths, vec![std::path::PathBuf::from("a.anicraft"), std::path::PathBuf::from("b.anicraft")]);
         assert_eq!(edited.last_session.active, Some(1));
+        // Paths that differ only in case are two documents on a case-sensitive volume: both stay,
+        // and the active one keeps its own index.
+        let cased = SessionDocs { paths: vec!["A.anicraft".into(), "a.anicraft".into()], active: Some(1) }.sanitized();
+        assert_eq!(cased.paths, vec![std::path::PathBuf::from("A.anicraft"), std::path::PathBuf::from("a.anicraft")]);
+        assert_eq!(cased.active, Some(1));
 
         // Out-of-bounds active and wrong-typed last_session degrade safely.
         let bad_type = Prefs::from_json(r#"{"ui_scale": 1.25, "last_session": 99}"#);
