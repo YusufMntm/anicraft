@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+* **Array panel** (Window › Array): preview and commit Linear, Grid, and Radial
+  layouts, including Circle and Spiral. Property stops and easing vary transforms,
+  colour effects, and filters across instances. Spatial output can give each
+  instance a unique Symbol with its own timeline. Linear Arrays can create an
+  editable Classic Tween or Hold Keyframes. Circle and Spiral Arrays can create
+  editable Motion Tweens with independent property and path easing. Preview
+  edits have their own Undo/Redo, and each commit is one document undo step.
+
+* **Opening Lottie animations** (backlog P-062, ADR 0146; a user request). **File › Open…**
+  opens a Lottie `.json` or dotLottie `.lottie` file as a new, unsaved document (`file.open`):
+  layers in their order with their names and the frames they show, shapes with their fills,
+  strokes and gradients, precompositions as graphic symbols, and layers that move as motion
+  tweens that keep each key's ease and holds. What doesn't come across yet (animated paths,
+  mattes, images, text, trim paths and other modifiers, expressions) is named in the report.
 * **AI agents in the open window** (#818). With the ArtCraft Launcher's AI agents switch on, an
   agent such as Claude edits the AniCraft window you have open, through plain
   `anicraft-cli mcp`, with no port or token to set up; while AniCraft is closed it starts it,
