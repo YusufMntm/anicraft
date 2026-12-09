@@ -175,3 +175,7 @@ OR Apache-2.0) is noted in the table.
 About 420 crates across all target platforms, all permissively licensed. Policy, audit command,
 results and elected licences are in [`docs/legal/compliance.md`](docs/legal/compliance.md). The
 generated inventory is [`docs/legal/third-party-inventory.txt`](docs/legal/third-party-inventory.txt).
+
+## FreeBSD audio
+
+The FreeBSD build uses [Storytold’s CPAL 0.18.2 fork](https://github.com/storytold/cpal/tree/a75dc0d8110096ce65e925647a25bf90e7943047) (Apache-2.0) with the [pulseaudio 0.3.2 client](https://crates.io/crates/pulseaudio/0.3.2) (MIT). Its licence is in `NOTICE`.

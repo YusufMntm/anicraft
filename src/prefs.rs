@@ -180,6 +180,9 @@ pub struct Prefs {
     /// The saved documents open in the last session, and which one was active (P-050).
     #[serde(deserialize_with = "lenient_last_session", skip_serializing_if = "SessionDocs::is_empty")]
     pub last_session: SessionDocs,
+    /// The status bar has said once that a click with the Selection tool takes one piece of raw
+    /// artwork and a double-click the pieces joined to it (#343).
+    pub pieces_hint_shown: bool,
     /// Brushes of your own (ADR 0068), for the Brush and the Paint Brush.
     #[serde(deserialize_with = "lenient_brushes")]
     pub brushes: anicraft_engine::brush_library::BrushLibrary,
@@ -333,6 +336,7 @@ impl Default for Prefs {
             start_screen: true,
             reopen_last_session: false,
             last_session: SessionDocs::default(),
+            pieces_hint_shown: false,
             brushes: Default::default(),
             brush_tool: None,
             paint_brush_tool: None,
