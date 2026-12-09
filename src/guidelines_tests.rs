@@ -150,6 +150,11 @@ fn palette_meets_contrast_and_target_minimums() {
     }
     crate::theme::apply_palette(&ctx, Palette::Graphite);
     assert!(sel_found.is_empty(), "text selection / IME contrast below WCAG AA:\n{}", sel_found.join("\n"));
+    // Text typed on the stage sits on the stage's own colour, whatever the theme (#765).
+    for paper in [egui::Color32::WHITE, egui::Color32::BLACK, egui::Color32::from_rgb(128, 128, 128), egui::Color32::from_rgb(255, 0, 0), egui::Color32::from_rgb(0, 0, 255)] {
+        let ratio = contrast(crate::theme::stage_ink(paper), paper);
+        assert!(ratio >= 4.5, "stage caret on {paper:?} is {ratio:.2}:1, needs 4.5:1");
+    }
     // Click targets (WCAG 2.5.8 asks for at least 24 × 24).
     const { assert!(TARGET >= 24.0 && TOOL_BUTTON >= TARGET) };
 }

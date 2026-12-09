@@ -914,6 +914,12 @@ pub fn stage_text_colour(c: anicraft_engine::doc::Rgba) -> Color32 {
     Color32::from_rgba_unmultiplied(b(c.r), b(c.g), b(c.b), b(c.a.max(0.25)))
 }
 
+/// Black or white, whichever reads better on `paper`: the caret and IME underline of text typed
+/// on the stage, which sit on the stage's colour rather than the theme's field (#765).
+pub fn stage_ink(paper: Color32) -> Color32 {
+    if contrast(Color32::BLACK, paper) >= contrast(Color32::WHITE, paper) { Color32::BLACK } else { Color32::WHITE }
+}
+
 /// The typefaces embedded at build time (Inter, JetBrains Mono), for text on the stage.
 pub fn embedded_fonts() -> Vec<std::sync::Arc<[u8]>> {
     [craft_fonts::UI_FONT, craft_fonts::MONO_FONT].into_iter().flatten().map(std::sync::Arc::from).collect()
