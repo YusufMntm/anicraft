@@ -14,7 +14,7 @@ pub fn specs() -> Vec<CommandSpec> {
     let mut v = vec![
         CommandSpec { id: "file.new", label: "New", menu: "File", shortcut: Some("Ctrl+N"), params: "{width?, height?, fps?}", mutates: false, run: new_doc },
         CommandSpec { id: "file.new_sample", label: "New from Sample", menu: "File", shortcut: None, params: "{which?: demo (default) | interactive (a menu with a Play button, for Test Movie) | arm (three parented layers, ADR 0113)}", mutates: false, run: new_sample },
-        CommandSpec { id: "file.open", label: "Open…", menu: "File", shortcut: Some("Ctrl+O"), params: "{path, unsaved? (opens it as unsaved work: a restored copy), untitled? (with no file name, so Save asks for one)}", mutates: false, run: open },
+        CommandSpec { id: "file.open", label: "Open…", menu: "File", shortcut: Some("Ctrl+O"), params: "{path (.anicraft; an Animate .fla, .xfl or XFL folder; a Lottie .json or dotLottie .lottie animation, opened as a new unsaved document → {report, left_out, layers, motion_tweens}), unsaved? (opens it as unsaved work: a restored copy), untitled? (with no file name, so Save asks for one)}", mutates: false, run: open },
         CommandSpec { id: "file.save", label: "Save", menu: "File", shortcut: Some("Ctrl+S"), params: "{path?, confirm?}", mutates: false, run: save },
         CommandSpec {
             id: "file.save_as",
@@ -34,7 +34,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Import to Stage…",
             menu: "File/Import",
             shortcut: Some("Ctrl+R"),
-            params: "{path (.svg, .png, .jpg, .psd; or a .wav, .ogg or .mp3 sound: onto a new layer at the playhead), x?, y? (top-left on the stage; default: centred), cx?, cy? (centred on that point instead), layer? (new (default) | active: a one-layer drawing goes into the active layer's keyframe at the playhead), match_stage?: false (SVG only: set the stage to the SVG size rounded up to whole pixels, and place it at the origin unless coordinates are given)}",
+            params: "{path (.svg, .png, .jpg, .bmp, .webp, .gif, .psd; or a .wav, .ogg or .mp3 sound: onto a new layer at the playhead), x?, y? (top-left on the stage; default: centred), cx?, cy? (centred on that point instead), layer? (new (default) | active: a one-layer drawing goes into the active layer's keyframe at the playhead), match_stage?: false (SVG only: set the stage to the SVG size rounded up to whole pixels, and place it at the origin unless coordinates are given)}",
             mutates: true,
             run: import_to_stage,
         },
@@ -296,6 +296,9 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
         info["merged_keyframes"] = json!(merged);
         return Ok(info);
     }
+    if is_lottie(&path) {
+        return open_lottie(s, &path);
+    }
     let doc = format::load(&path)?;
     s.replace_document(doc, (!untitled).then(|| path.clone()));
     if unsaved {
@@ -304,6 +307,38 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
         s.recent.add(&path);
     }
     Ok(s.info())
+}
+
+/// Whether `path` names a Lottie animation: a `.lottie` (dotLottie) archive, or a `.json` file
+/// that holds one (ADR 0146).
+pub(crate) fn is_lottie(path: &std::path::Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("lottie") => true,
+        Some("json") => crate::vfs::read_bounded(path, 1 << 20)
+            .is_ok_and(|head| head.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') && head.windows(8).any(|w| w == b"\"layers\"")),
+        _ => false,
+    }
+}
+
+/// Opens a Lottie or dotLottie animation as a new, unsaved document, as an Animate file is
+/// opened: Save asks for a `.anicraft` name and never writes over the animation (ADR 0146).
+fn open_lottie(s: &mut Session, path: &std::path::Path) -> Result<Value> {
+    let max = anicraft_lottie::MAX_DOTLOTTIE_BYTES;
+    if crate::vfs::len(path)? > max {
+        return Err(EngineError::Format(format!("{} is too large to open", path.display())));
+    }
+    let data = crate::vfs::read_bounded(path, max)?;
+    let (doc, report) = anicraft_lottie::import(&data).map_err(|e| EngineError::Format(format!("{}: {e}", path.display())))?;
+    s.replace_document(doc, None);
+    s.imported = Some(Import::of(path));
+    s.recent.add(path);
+    let mut info = s.info();
+    info["report"] = json!(report.summary());
+    info["left_out"] = json!(report.notes);
+    info["layers"] = json!(report.layers);
+    info["motion_tweens"] = json!(report.tweens);
+    Ok(info)
 }
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
@@ -360,6 +395,12 @@ fn export_png(s: &mut Session, p: &Value) -> Result<Value> {
 /// Largest file Import to Stage reads.
 pub(crate) const MAX_IMPORT_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Whether `path` names a raster image file AniCraft imports as a bitmap.
+pub(crate) fn is_image(path: &std::path::Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif"))
+}
+
 /// Import to Stage: the drawing's shapes and text become editable elements on a new layer
 /// named after the file, in a keyframe at the playhead, selected, as one undo step. A drawing
 /// with clip paths or masks becomes a folder named after the file, with mask layers over the
@@ -374,8 +415,8 @@ pub(crate) fn import_to_stage(s: &mut Session, p: &Value) -> Result<Value> {
     if crate::cmds_sound::is_sound(&path) {
         return crate::cmds_sound::import_to_stage(s, &path);
     }
-    if !matches!(ext.as_deref(), Some("svg" | "png" | "jpg" | "jpeg" | "psd")) {
-        return Err(EngineError::Param("Import to Stage reads SVG drawings, PNG, JPEG or PSD images, and WAV, Ogg Vorbis or MP3 sounds".into()));
+    if !matches!(ext.as_deref(), Some("svg" | "psd")) && !is_image(&path) {
+        return Err(EngineError::Param("Import to Stage reads SVG drawings, PNG, JPEG, BMP, WebP, GIF or PSD images, and WAV, Ogg Vorbis or MP3 sounds".into()));
     }
     let size = crate::vfs::len(&path)?;
     if size > MAX_IMPORT_BYTES {
@@ -664,8 +705,9 @@ fn timeline_len(s: &Session, id: anicraft_doc::SymbolId) -> usize {
     s.doc.library.iter().find(|x| x.id == id).map_or(0, |x| x.timeline.layers.len())
 }
 
-/// A PNG or JPEG as a bitmap in the document, and the one shape that shows it: a rectangle of
-/// the image's size filled with it. JPEGs are kept as PNG (lossless, so nothing degrades).
+/// A PNG, JPEG, BMP, WebP or GIF as a bitmap in the document, and the one shape that shows it:
+/// a rectangle of the image's size filled with it. Non-PNG images are kept as PNG (lossless,
+/// so nothing degrades; animated GIF and WebP keep their first frame).
 fn import_image(s: &mut Session, path: &std::path::Path, bytes: Vec<u8>) -> Result<anicraft_svg::SvgImport> {
     let id = anicraft_doc::BitmapId(s.doc.alloc_id());
     let name: String = path.file_name().map_or_else(|| "image".into(), |n| n.to_string_lossy().chars().take(128).collect());
