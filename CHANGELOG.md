@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+* **Agents in the open window without the launcher.** Preferences › Agents › **Let AI agents
+  use this window** (off until you turn it on) lets agents edit the AniCraft window you have open through
+  plain `anicraft-cli mcp`, as the launcher's switch does with the suite's `AI-MCP` flag: the
+  same loopback link, token and agent folders. With the flag the launcher's switch still decides.
+  `--control` with `mcp --bridge` still works for now (deprecated). docs/mcp.md now starts with
+  how to set up the CLI, for the open window and headless.
 * **A failed or cancelled video export now leaves an existing file in place.** `file.export_video`
   writes to a sibling temporary file and moves it into place only after ffmpeg succeeds, removing
   the temporary file on failure or cancel.
@@ -90,6 +96,9 @@
   and the file dialogs now read `.bmp`, `.webp` and `.gif` images in addition to PNG and JPEG,
   converting them losslessly to PNG in the document (first frame only for animated GIF and WebP;
   **Import Video…** still imports an animated GIF's frames through ffmpeg).
+* **Curves on either side of a crossing line stay independent** (#749): dragging a curve handle or
+  bending a curve at a junction where three or more edges meet (such as a straight line crossing a
+  curve) no longer turns the opposite curve's handle; smooth two-edge anchors still couple as before.
 * **Layer effects and the Frame Picker** (M7, ADR 0141; backlog P-026 and P-027; #464, #60,
   #452, #656). Both follow first versions by DadStay in outside PR #619, rebuilt.
   * **A colour effect, a blend mode and filters on a layer or on a keyframe.** Properties ›
@@ -111,6 +120,10 @@
 * **Lottie export includes placed bitmaps** (#755, reported by henok-ts): imported images and
   other placed bitmaps become image layers with embedded PNG assets, keeping their tweens,
   opacity and masks. Bitmap fills are still named in the export report.
+* **A first-use hint that a fill and its outline are separate pieces** (#343, backlog P-017):
+  the first time a click with the Selection tool takes one piece of merged drawing that has
+  others joined to it, the status bar says that a double-click selects them all. It is said
+  once; a preference remembers it.
 * **Third issue batch** (M8, ADR 0136; backlog P-012, P-018, P-020, P-021). Fifteen pull
   requests from outside, merged with their commits and listed below, by Yusuf Mantam (YusufMntm),
   Ap3pp3rs94 and Will Makes (WillMakes), with these fixes on top:
