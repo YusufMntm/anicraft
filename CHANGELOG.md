@@ -87,6 +87,9 @@
   and the file dialogs now read `.bmp`, `.webp` and `.gif` images in addition to PNG and JPEG,
   converting them losslessly to PNG in the document (first frame only for animated GIF and WebP;
   **Import Video…** still imports an animated GIF's frames through ffmpeg).
+* **Curves on either side of a crossing line stay independent** (#749): dragging a curve handle or
+  bending a curve at a junction where three or more edges meet (such as a straight line crossing a
+  curve) no longer turns the opposite curve's handle; smooth two-edge anchors still couple as before.
 * **ADPCM WAV sounds are listed as supported, and play in HTML export** (backlog P-037). WAV
   files in IMA ADPCM or Microsoft ADPCM already imported; tests now pin it and the guide and
   parity table say so. The HTML canvas page re-encodes such WAVs to 16-bit PCM, since browsers
@@ -113,6 +116,10 @@
 * **Lottie export includes placed bitmaps** (#755, reported by henok-ts): imported images and
   other placed bitmaps become image layers with embedded PNG assets, keeping their tweens,
   opacity and masks. Bitmap fills are still named in the export report.
+* **A first-use hint that a fill and its outline are separate pieces** (#343, backlog P-017):
+  the first time a click with the Selection tool takes one piece of merged drawing that has
+  others joined to it, the status bar says that a double-click selects them all. It is said
+  once; a preference remembers it.
 * **Third issue batch** (M8, ADR 0136; backlog P-012, P-018, P-020, P-021). Fifteen pull
   requests from outside, merged with their commits and listed below, by Yusuf Mantam (YusufMntm),
   Ap3pp3rs94 and Will Makes (WillMakes), with these fixes on top:
