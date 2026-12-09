@@ -1526,7 +1526,7 @@ fn gpu_matches_the_oracle_on_filtered_symbols_in_context() {
         let mut items = vec![bg.clone()];
         items.extend(symbol_items(0));
         scenes.push((name, DisplayList {
-            left_out: false, links: Vec::new(), clip_modes: Vec::new(), items, clip_parents: Vec::new(), groups: vec![filtered_group(filters)],
+            stroke_joins: Vec::new(), left_out: false, links: Vec::new(), clip_modes: Vec::new(), items, clip_parents: Vec::new(), groups: vec![filtered_group(filters)],
         }));
     }
     // Several filters in a row, at part opacity, multiplied.
