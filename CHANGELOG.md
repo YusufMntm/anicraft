@@ -108,6 +108,10 @@
 * **Lottie export includes placed bitmaps** (#755, reported by henok-ts): imported images and
   other placed bitmaps become image layers with embedded PNG assets, keeping their tweens,
   opacity and masks. Bitmap fills are still named in the export report.
+* **A first-use hint that a fill and its outline are separate pieces** (#343, backlog P-017):
+  the first time a click with the Selection tool takes one piece of merged drawing that has
+  others joined to it, the status bar says that a double-click selects them all. It is said
+  once; a preference remembers it.
 * **Sound playback and scrubbing stay inside the symbol being edited** (#762, reported by T3rragon):
   playing or scrubbing inside a symbol now plays only that symbol's own timeline (and symbols
   nested inside it) at its own frame, instead of playing the scene's sounds underneath.
