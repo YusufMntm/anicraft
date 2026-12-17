@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+* **Tool flyouts** (#887, backlog P-024). Click a grouped button to use its displayed tool,
+  or hold and drag to choose another. The corner triangle, right-click, and keyboard also
+  open the choices. Each group remembers its last-used tool across restarts, including
+  tools chosen by shortcut. Snap to Objects and the fill and stroke swatches stay visible
+  while the tool list scrolls.
+
+* **Agents in the open window without the launcher.** Preferences › Agents › **Let AI agents
+  use this window** (off until you turn it on) lets agents edit the AniCraft window you have open through
+  plain `anicraft-cli mcp`, as the launcher's switch does with the suite's `AI-MCP` flag: the
+  same loopback link, token and agent folders. With the flag the launcher's switch still decides.
+  `--control` with `mcp --bridge` still works for now (deprecated). docs/mcp.md now starts with
+  how to set up the CLI, for the open window and headless.
 * **Array panel** (Window › Array): preview and commit Linear, Grid, and Radial
   layouts, including Circle and Spiral. Property stops and easing vary transforms,
   colour effects, and filters across instances. Spatial output can give each
