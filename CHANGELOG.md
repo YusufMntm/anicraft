@@ -118,10 +118,9 @@
 * **Moving artwork leaves a faint ghost and hides the selection box** (#592, #586, backlog P-057):
   dragging a selection with the Selection tool, Free Transform (by its body), Subselection or Edit
   Multiple Frames now keeps a faint picture of the artwork at its press position underneath the
-  live artwork until you let go, and hides the selection box, raw
-  selection stipple and Free Transform handles while the button is held. Symbol instances and
-  groups show a small unfilled circle at their transformation point while moving; scale, rotate
-  and skew handle drags keep their box.
+  live artwork until you let go. The Selection tool also hides the selection box and raw
+  selection stipple while the button is held (symbol instances and groups show a small unfilled
+  circle at their transformation point instead); Free Transform keeps its box and handles.
 * **Third issue batch** (M8, ADR 0136; backlog P-012, P-018, P-020, P-021). Fifteen pull
   requests from outside, merged with their commits and listed below, by Yusuf Mantam (YusufMntm),
   Ap3pp3rs94 and Will Makes (WillMakes), with these fixes on top:

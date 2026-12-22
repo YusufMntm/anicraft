@@ -556,7 +556,7 @@ scales about the transformation point instead),
 the line between two handles to **skew** (the opposite edge stays where it is; **Alt** skews
 about the transformation point), just outside a corner to **rotate** (the pointer turns
 into a curved arrow there; **Shift** snaps to 15°, **Alt** rotates about the opposite corner),
-or inside the box to **move** (while held, the handles hide and a faint picture stays where the
+or inside the box to **move** (while held, the box and handles stay and a faint picture stays where the
 artwork began; an **Alt**-drag copy leaves the original in place and shows none).
 
 One selected object shows **its own box**: turn a symbol, a group, text or a drawing object

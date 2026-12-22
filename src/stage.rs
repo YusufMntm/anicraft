@@ -329,18 +329,17 @@ const MAX_ORIGIN_MARKS: usize = 400;
 /// transformation point while its selection box is hidden during a move drag (#592).
 pub(crate) const DRAG_PIVOT_RADIUS: f32 = 3.5;
 
-/// Whether `drag` is moving selected artwork as a whole: hides selection boxes/handles and keeps
-/// a faint press-position ghost under the live artwork (#586, #592). Scale/rotate/skew/pivot
-/// handle drags return `false` so their box stays visible.
+/// Whether `drag` is moving selected artwork as a whole: keeps a faint press-position ghost under
+/// the live artwork (#586, #592). Scale/rotate/skew/pivot handle drags return `false`.
 pub(crate) fn is_move_drag(drag: Drag) -> bool {
     matches!(drag, Drag::Move { .. } | Drag::SnapMove { .. } | Drag::MultiMove { .. } | Drag::Transform { kind: XfKind::Move, .. } | Drag::MultiTransform { kind: XfKind::Move, .. })
 }
 
-/// Whether selection boxes, raw-shape stipple and Free Transform handles show on the stage:
-/// hidden while a move drag holds the artwork (#592), shown again on release and during handle
-/// drags.
+/// Whether selection boxes and raw-shape stipple show on the stage: hidden while a Selection-tool
+/// move holds the artwork (#592), shown again on release. Free Transform keeps its box and
+/// handles while its body is dragged, as Animate does; only the ghost marks the move there.
 pub(crate) fn show_selection_chrome(drag: Drag) -> bool {
-    !is_move_drag(drag)
+    !matches!(drag, Drag::Move { .. } | Drag::SnapMove { .. } | Drag::MultiMove { .. })
 }
 
 /// Captures a faint press-position snapshot of the selected artwork when a move drag begins
@@ -1650,7 +1649,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let transforming = app.tool == Tool::Transform;
     // An open envelope (ADR 0080) shows its mesh instead of boxes.
     let enveloped = crate::shape_envelope::shown(app).is_some() || crate::shape_distort::shown(app).is_some();
-    // Hide selection boxes, stipple and Free Transform handles during a move drag (#592).
+    // Hide selection boxes and stipple during a Selection-tool move drag (#592).
     let show_chrome = show_selection_chrome(app.drag);
     // Selected raw fills and strokes (ADRs 0031, 0041) show an
     // Animate-style stipple overlay instead of a bounding box.
@@ -1760,7 +1759,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let xf_box = if multi { crate::onion::selection_bounds(app).map(crate::xform::Frame::upright) } else if preview { None } else { crate::xform::frame(app) };
     // Every selected element, on whichever layer it is (ADR 0044).
     let marked = if show_edges { app.s.selected_elements() } else { Vec::new() };
-    let marked_len = marked.len();
     for (layer, e) in marked {
         let id = e.id;
         let b = app.s.element_bounds_on(layer, id);
@@ -1789,11 +1787,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             // instance or group draw a small unfilled circle at its transformation point so the
             // artist still sees what moves (#592).
             if matches!(e.kind, anicraft_engine::doc::ElementKind::Symbol { .. } | anicraft_engine::doc::ElementKind::Group { .. }) {
-                let at = if transforming && marked_len == 1 {
-                    xf_box.map_or_else(|| b.center(), |f| f.point)
-                } else {
-                    e.pivot().map(|p| e.transform.apply(p)).filter(|p| p.is_finite()).unwrap_or_else(|| b.center())
-                };
+                let at = e.pivot().map(|p| e.transform.apply(p)).filter(|p| p.is_finite()).unwrap_or_else(|| b.center());
                 painter.circle_stroke(to_screen(at), DRAG_PIVOT_RADIUS, Stroke::new(1.0, T.ink));
             }
             continue;
@@ -7115,10 +7109,11 @@ mod pointer_tests {
         assert_eq!(pivots_after, 0, "drag-only pivot circle hides on release");
     }
 
-    /// #592 / #586: dragging a Free Transform box by its body (`XfKind::Move`) hides the box and
-    /// captures a move ghost, whereas dragging a scale handle keeps the box and captures no ghost.
+    /// #592 / #586: dragging a Free Transform box by its body (`XfKind::Move`) keeps the box and
+    /// handles, as Animate does, and captures a move ghost; dragging a scale handle keeps the box
+    /// and captures no ghost.
     #[test]
-    fn free_transform_body_move_hides_box_while_scale_handle_keeps_box() {
+    fn free_transform_body_move_keeps_box_and_ghost_while_scale_handle_keeps_box() {
         let (mut app, ctx, at) = scene();
         app.run("edit.select_all", json!({}));
         app.run("edit.delete", json!({}));
@@ -7151,9 +7146,9 @@ mod pointer_tests {
         frame(&mut app, vec![button(inside, true)]);
         let (handles_move, pivots_move) = frame(&mut app, vec![Event::PointerMoved(moved)]);
         assert!(matches!(app.drag, Drag::Transform { kind: XfKind::Move, .. }), "body drag is XfKind::Move: {:?}", app.drag);
-        assert!(!show_selection_chrome(app.drag));
-        assert_eq!(handles_move, 0, "Free Transform box and handles hide during body move");
-        assert_eq!(pivots_move, 1, "symbol keeps unfilled pivot circle during Free Transform body move");
+        assert!(show_selection_chrome(app.drag), "body move keeps selection chrome");
+        assert!(handles_move >= 8, "Free Transform box and handles stay during body move: {handles_move}");
+        assert_eq!(pivots_move, 0, "the box stays, so no drag-only pivot circle");
         let ghost = app.move_ghost.as_ref().expect("body move captures ghost");
         assert!(ghost.elements[0].1.transform.translation().distance(app.s.selected_elements()[0].1.transform.translation()) > 10.0);
 
