@@ -269,6 +269,45 @@ fn pictures_read_for_another_document_or_timeline_are_refused() {
 }
 
 #[test]
+fn pictures_land_only_in_the_scene_they_were_read_for() {
+    let d = dir("scene");
+    png(&d, "s1.png", 1);
+    let picked = png(&d, "s2.png", 2);
+    let p = json!({"path": picked});
+    // Two scenes, the first one open.
+    let two = || {
+        let mut s = Session::default();
+        s.execute("scene.new", &json!({})).unwrap();
+        s.execute("scene.select", &json!({"scene": 0})).unwrap();
+        s
+    };
+    // Deleted: the other scene takes its index.
+    let mut s = two();
+    let ready = read_ahead(&s, &p);
+    s.execute("scene.delete", &json!({"scene": 0})).unwrap();
+    let before = snap(&s.doc);
+    s.staged_sequence = Some(ready);
+    let e = s.execute("file.import_image_sequence", &p).unwrap_err().to_string();
+    assert!(e.contains("another timeline"), "{e}");
+    assert_eq!(snap(&s.doc), before);
+    // Only moved: it is the same scene at another index.
+    let mut s = two();
+    s.staged_sequence = Some(read_ahead(&s, &p));
+    s.execute("scene.move_down", &json!({})).unwrap();
+    assert_eq!(run(&mut s, p.clone())["frames"], 2);
+}
+
+#[test]
+fn a_number_too_large_to_count_is_refused_by_name() {
+    let d = dir("huge");
+    let picked = png(&d, "h1.png", 1);
+    png(&d, "h99999999999999999999.png", 2);
+    let s = Session::default();
+    let e = cmds_sequence::request(&s, &json!({"path": picked})).map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("h99999999999999999999.png") && e.contains("too large"), "{e}");
+}
+
+#[test]
 fn a_folder_too_full_to_list_is_refused_pointing_to_paths() {
     let d = dir("full");
     png(&d, "f1.png", 1);

@@ -52,8 +52,15 @@ pub struct Request {
     asked: Value,
     frame: u32,
     origin: u64,
-    scene: usize,
+    /// The layers of the scene it was asked in. Scenes have no id of their own, and their
+    /// index is taken over by another scene when one is deleted; layer ids are the scene's.
+    scene: Vec<LayerId>,
     opened: Vec<(Opened, Option<(LayerId, ElementId)>)>,
+}
+
+/// The layers of the open scene's timeline.
+fn scene_layers(s: &Session) -> Vec<LayerId> {
+    s.doc.scenes.get(s.scene).map_or_else(Vec::new, |sc| sc.timeline.layers.iter().map(|l| l.id).collect())
 }
 
 /// What is open for editing above the scene.
@@ -112,7 +119,9 @@ pub(crate) fn run_of(picked: &Path, limit: usize) -> Result<(Vec<PathBuf>, u64)>
     }
     let folder = picked.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let ext = extension(picked);
-    let listed = crate::vfs::list(folder, limit.saturating_add(1));
+    let listed = crate::vfs::list_all(folder, limit.saturating_add(1)).map_err(|e| {
+        EngineError::Param(format!("{}: the folder could not be read in full ({e}), so the sequence may be incomplete: give the pictures as 'paths'", folder.display()))
+    })?;
     if listed.len() > limit {
         return Err(EngineError::Param(format!("{} holds more than {limit} files, too many to be sure of finding the whole sequence: give the pictures as 'paths'", folder.display())));
     }
@@ -130,7 +139,13 @@ pub(crate) fn run_of(picked: &Path, limit: usize) -> Result<(Vec<PathBuf>, u64)>
             picked.display()
         )));
     }
-    let numbers: Vec<u64> = files.iter().map(|f| numbered(f).number.map_or(0, |n| if n.is_empty() { 0 } else { n.parse().unwrap_or(u64::MAX) })).collect();
+    let mut numbers: Vec<u64> = Vec::with_capacity(files.len());
+    for f in &files {
+        // No digits left: the number was all zeros.
+        let digits = numbered(f).number.unwrap_or_default();
+        let value = if digits.is_empty() { Ok(0) } else { digits.parse() };
+        numbers.push(value.map_err(|_| EngineError::Param(format!("{}: its number is too large for a picture of a sequence", f.display())))?);
+    }
     let missing = numbers.windows(2).fold(0u64, |sum, w| match w {
         [a, b] => sum.saturating_add(b.saturating_sub(*a).saturating_sub(1)),
         _ => sum,
@@ -178,7 +193,7 @@ pub fn request(s: &Session, p: &Value) -> Result<Request> {
     let first = files.first().map(PathBuf::as_path).unwrap_or(Path::new(""));
     let name: String = numbered(first).prefix.trim_end_matches([' ', '_', '-', '.', '(']).trim().chars().take(96).collect();
     let name = if name.is_empty() { "Sequence".into() } else { name };
-    Ok(Request { files, name, step, max_frames: room.min(MAX_EMBED_FRAMES), missing, budget: EMBED_BUDGET, asked: p.clone(), frame: s.frame, origin: s.origin, scene: s.scene, opened: opened(s) })
+    Ok(Request { files, name, step, max_frames: room.min(MAX_EMBED_FRAMES), missing, budget: EMBED_BUDGET, asked: p.clone(), frame: s.frame, origin: s.origin, scene: scene_layers(s), opened: opened(s) })
 }
 
 /// One picture, checked from its header before it is decoded. `None`: it does not fit in what
@@ -248,7 +263,7 @@ fn import_image_sequence(s: &mut Session, p: &Value) -> Result<Value> {
 fn land(s: &mut Session, req: &Request, p: &Value) -> Result<()> {
     let gone = if s.origin != req.origin {
         Some("another document was opened while the pictures were being read: import them again")
-    } else if s.scene != req.scene || opened(s) != req.opened {
+    } else if !scene_layers(s).iter().any(|id| req.scene.contains(id)) || opened(s) != req.opened {
         Some("another timeline was opened while the pictures were being read: import them again")
     } else if *p != req.asked {
         Some("the pictures that were read are for another import: import them again")
