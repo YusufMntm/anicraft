@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+* **Import Image Sequence** (#999, backlog P-037). **File › Import › Import Image Sequence…**
+  (`file.import_image_sequence`) takes any one picture of a numbered run, such as a PNG
+  sequence rendered elsewhere, and brings the whole run in as keyframes on a new layer from the
+  playhead, in number order. Gaps in the numbering are counted and reported.
+
 ## 0.4.0 (2026-12-19)
 
 * Brush strokes respond to shared tablet pressure on Windows, macOS, X11, Xwayland,

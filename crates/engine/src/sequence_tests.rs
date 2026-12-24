@@ -1,0 +1,224 @@
+//! Import Image Sequence (P-037): a numbered run becomes keyframes in natural order, within the
+//! import limits, in one undo step; a bad file leaves the document alone.
+
+use super::*;
+use crate::cmds_sequence;
+use anicraft_doc::{Bitmap, BitmapId, ElementKind};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+struct Dir(PathBuf);
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn dir(tag: &str) -> Dir {
+    let d = std::env::temp_dir().join(format!("anicraft-sequence-{tag}-{}-{}", std::process::id(), crate::vfs::random_suffix()));
+    std::fs::create_dir_all(&d).unwrap();
+    Dir(d)
+}
+
+/// A PNG `w` × 2 (the width tells the pictures apart).
+fn png(dir: &Dir, name: &str, w: u32) -> String {
+    let b = Bitmap::from_rgba(BitmapId(1), "p", w, 2, vec![200; (w * 2 * 4) as usize]).unwrap();
+    let path = dir.0.join(name);
+    std::fs::write(&path, b.png.as_slice()).unwrap();
+    path.display().to_string()
+}
+
+fn run(s: &mut Session, p: Value) -> Value {
+    match s.execute("file.import_image_sequence", &p) {
+        Ok(v) => v,
+        Err(e) => panic!("{p}: {e}"),
+    }
+}
+
+fn snap(doc: &anicraft_doc::Document) -> String {
+    serde_json::to_string(doc).unwrap()
+}
+
+/// (first frame, frames, picture width, left edge) of every keyframe with a picture on the
+/// active layer.
+fn keys(s: &Session) -> Vec<(u32, u32, u32, f32)> {
+    let layer = s.active_layer().unwrap();
+    layer
+        .keyframes
+        .iter()
+        .filter_map(|k| {
+            let el = k.elements.first()?;
+            let ElementKind::Shape(shape) = &el.kind else { return None };
+            let Some(anicraft_doc::Paint::Bitmap { bitmap, .. }) = shape.fill else { return None };
+            let b = s.doc.bitmaps.iter().find(|b| b.id == bitmap)?;
+            Some((k.start, k.duration, b.width, el.transform.apply(anicraft_geom::Vec2::new(0.0, 0.0)).x))
+        })
+        .collect()
+}
+
+fn widths(s: &Session) -> Vec<u32> {
+    keys(s).iter().map(|k| k.2).collect()
+}
+
+#[test]
+fn a_run_picked_from_the_middle_comes_in_natural_order() {
+    // Unpadded: "2" before "10".
+    let d = dir("unpadded");
+    for n in [1, 2, 10, 11] {
+        png(&d, &format!("walk{n}.png"), n);
+    }
+    let middle = d.0.join("walk10.png").display().to_string();
+    // Neither another name, nor another extension, nor a name without a number is in the run.
+    png(&d, "run3.png", 30);
+    png(&d, "walk3.bmp", 31);
+    png(&d, "walk.png", 32);
+    png(&d, "walk3x.png", 33);
+    let mut s = Session::default();
+    let out = run(&mut s, json!({"path": middle}));
+    assert_eq!(widths(&s), [1, 2, 10, 11]);
+    assert_eq!(out["missing"], 7, "3 to 9");
+    assert!(out["note"].as_str().unwrap().contains('7'), "{out}");
+    assert_eq!(s.active_layer().unwrap().name, "walk");
+
+    // Padded, and an extension in another case.
+    let d = dir("padded");
+    png(&d, "f_0008.PNG", 8);
+    png(&d, "f_0009.png", 9);
+    let picked = png(&d, "f_0010.png", 10);
+    let mut s = Session::default();
+    let out = run(&mut s, json!({"path": picked}));
+    assert_eq!(widths(&s), [8, 9, 10]);
+    assert_eq!((out["missing"].as_u64(), out["note"].is_null()), (Some(0), true), "{out}");
+    assert_eq!(s.active_layer().unwrap().name, "f");
+}
+
+#[test]
+fn pictures_land_from_the_playhead_each_at_its_own_size_in_one_step_and_are_saved() {
+    let d = dir("place");
+    png(&d, "a1.png", 4);
+    let picked = png(&d, "a2.png", 20);
+    let mut s = Session { frame: 5, ..Default::default() };
+    let before = snap(&s.doc);
+    let layers = s.timeline().layers.len();
+    let out = run(&mut s, json!({"path": picked, "step": 3}));
+    let middle = s.doc.stage.width as f32 * 0.5;
+    assert_eq!(keys(&s), [(5, 3, 4, middle - 2.0), (8, 3, 20, middle - 10.0)]);
+    assert_eq!((out["frames"].as_u64(), out["from"].as_u64()), (Some(2), Some(5)));
+    assert_eq!(s.timeline().layers.len(), layers + 1);
+
+    let file = d.0.join("seq.anicraft").display().to_string();
+    s.execute("file.save", &json!({"path": file})).unwrap();
+    let mut again = Session::default();
+    again.execute("file.open", &json!({"path": file})).unwrap();
+    assert_eq!(again.doc.bitmaps.len(), 2);
+    assert!(again.doc.bitmaps.iter().all(|b| b.pixels().is_some()));
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(snap(&s.doc), before, "one undo step");
+}
+
+#[test]
+fn listed_files_are_put_in_number_order() {
+    let d = dir("paths");
+    let paths: Vec<String> = [10, 2, 1].iter().map(|n| png(&d, &format!("p{n}.png"), *n)).collect();
+    let mut s = Session::default();
+    run(&mut s, json!({"paths": paths}));
+    assert_eq!(widths(&s), [1, 2, 10]);
+}
+
+#[test]
+fn a_file_without_a_sequence_is_refused_with_what_is_needed() {
+    let d = dir("alone");
+    let plain = png(&d, "plain.png", 1);
+    let alone = png(&d, "only1.png", 1);
+    let mut s = Session::default();
+    let before = snap(&s.doc);
+    for (p, says) in [(json!({"path": plain}), "no number"), (json!({"path": alone}), "only picture"), (json!({"paths": []}), "paths"), (json!({}), "one of the two")] {
+        let e = s.execute("file.import_image_sequence", &p).unwrap_err().to_string();
+        assert!(e.contains(says), "{p}: {e}");
+    }
+    assert_eq!(snap(&s.doc), before);
+}
+
+#[test]
+fn a_bad_file_is_named_and_nothing_changes() {
+    let d = dir("corrupt");
+    let first = png(&d, "c1.png", 2);
+    let mut bytes = std::fs::read(&first).unwrap();
+    bytes.truncate(bytes.len() / 2);
+    std::fs::write(d.0.join("c2.png"), &bytes).unwrap();
+    let mut s = Session::default();
+    let before = snap(&s.doc);
+    let e = s.execute("file.import_image_sequence", &json!({"path": first})).unwrap_err().to_string();
+    assert!(e.contains("c2.png"), "{e}");
+
+    // Over the file size limit: refused without being read.
+    std::fs::File::create(d.0.join("c2.png")).unwrap().set_len(crate::cmds_file::MAX_IMPORT_BYTES + 1).unwrap();
+    let e = s.execute("file.import_image_sequence", &json!({"path": first})).unwrap_err().to_string();
+    assert!(e.contains("c2.png") && e.contains("too large"), "{e}");
+    assert_eq!(snap(&s.doc), before);
+    assert!(!s.can_undo());
+}
+
+#[test]
+fn limits_leave_the_rest_out_and_say_so() {
+    let d = dir("limits");
+    for n in 1..=4 {
+        png(&d, &format!("l{n}.png"), n);
+    }
+    let picked = d.0.join("l1.png").display().to_string();
+    // Room on the timeline for two pictures of two frames.
+    let mut s = Session { frame: MAX_FRAME - 5, ..Default::default() };
+    let out = run(&mut s, json!({"path": picked, "step": 2}));
+    assert_eq!((out["frames"].as_u64(), out["truncated"].as_bool()), (Some(2), Some(true)), "{out}");
+    assert_eq!(widths(&s), [1, 2]);
+    assert!(out["note"].as_str().unwrap().contains("left out"));
+
+    // Decoded memory: widths 1, 2, 3, 4 at 2 high are 8, 16, 24, 32 bytes.
+    let s = Session::default();
+    let mut req = cmds_sequence::request(&s, &json!({"path": picked})).unwrap();
+    req.budget = 48;
+    assert_eq!(cmds_sequence::prepare(&req, None).unwrap().bitmaps.len(), 3);
+
+    // The layer limit and the end of the timeline, before anything is read.
+    let mut s = Session { frame: MAX_FRAME - 1, ..Default::default() };
+    assert!(s.execute("file.import_image_sequence", &json!({"path": picked, "step": 2})).is_err());
+    let mut s = Session::default();
+    let scene = Arc::make_mut(&mut s.doc.scenes[0]);
+    let layer = scene.timeline.layers[0].clone();
+    while scene.timeline.layers.len() < 1000 {
+        scene.timeline.layers.push(layer.clone());
+    }
+    let e = cmds_sequence::request(&s, &json!({"path": picked})).unwrap_err().to_string();
+    assert!(e.contains("too many layers"), "{e}");
+}
+
+#[test]
+fn a_cancelled_import_changes_nothing() {
+    let d = dir("cancel");
+    png(&d, "k1.png", 1);
+    let picked = png(&d, "k2.png", 2);
+    let mut s = Session::default();
+    let before = snap(&s.doc);
+    let job = Arc::new(publish::Control::default());
+    job.cancel();
+    s.job = Some(job);
+    assert!(matches!(s.execute("file.import_image_sequence", &json!({"path": picked})), Err(EngineError::Cancelled)));
+    assert_eq!(snap(&s.doc), before);
+}
+
+#[test]
+fn in_memory_the_run_is_found_among_the_files_put_there() {
+    std::thread::spawn(|| {
+        crate::vfs::use_memory();
+        let b = Bitmap::from_rgba(BitmapId(1), "p", 2, 2, vec![9; 16]).unwrap();
+        for name in ["in/m1.png", "in/m2.png"] {
+            crate::vfs::put(Path::new(name), b.png.to_vec()).unwrap();
+        }
+        let mut s = Session::default();
+        assert_eq!(run(&mut s, json!({"path": "in/m2.png"}))["frames"], 2);
+    })
+    .join()
+    .unwrap();
+}
