@@ -64,6 +64,8 @@ fn poll(app: &mut App, ctx: &egui::Context) {
         // i18n-exempt: an engine-style message, translated where it is shown
         Err(TryRecvError::Disconnected) => Err(EngineError::State("the pictures could not be read".into())),
     };
+    // Cancel wins, also over pictures that were all read before it was pressed.
+    let result = if d.control.cancelled() { Err(EngineError::Cancelled) } else { result };
     match result {
         // Another document is in front now: this one stays as it is.
         Ok(_) if app.tabs.active_id() != d.tab => app.status_err(tr!("The pictures were not imported: another document was opened while they were being read. Import them again.")),

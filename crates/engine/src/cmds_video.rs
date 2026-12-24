@@ -229,7 +229,7 @@ pub(crate) fn place_pictures(s: &mut Session, name: &str, folder: Option<FolderI
     let mut first = None;
     for (j, mut b) in bitmaps.into_iter().enumerate() {
         // Picture `j` shows from frame `at + j × step`, for `step` frames: exactly.
-        let Some(frame) = (j as u32).checked_mul(step).and_then(|d| at.checked_add(d)).filter(|f| *f < MAX_FRAME) else { break };
+        let Some(frame) = (j as u32).checked_mul(step).and_then(|d| at.checked_add(d)).filter(|f| *f <= MAX_FRAME) else { break };
         let bid = BitmapId(s.doc.alloc_id());
         b.id = bid;
         b.name = format!("{name} {:04}", j + 1);

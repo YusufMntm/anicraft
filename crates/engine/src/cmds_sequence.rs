@@ -5,21 +5,24 @@
 //! it on another thread with progress and Cancel and hands the result to the command.
 
 use crate::cmds_file::{MAX_IMPORT_BYTES, is_image};
+use crate::editing::Opened;
 use crate::params::*;
 use crate::publish::Control;
 use crate::video::{EMBED_BUDGET, MAX_EMBED_FRAMES, MAX_STEP};
 use crate::{CommandSpec, EngineError, MAX_FRAME, Result, Session};
-use anicraft_doc::{Bitmap, BitmapId};
+use anicraft_doc::{Bitmap, BitmapId, ElementId, LayerId};
 use anicraft_geom::Affine;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-/// Most folder entries looked at to find a run.
+const ID: &str = "file.import_image_sequence";
+
+/// Most folder entries looked at to find a run; a fuller folder is refused.
 const MAX_LISTED: usize = 200_000;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec {
-        id: "file.import_image_sequence",
+        id: ID,
         label: "Import Image Sequence…",
         menu: "File/Import",
         shortcut: None,
@@ -44,6 +47,18 @@ pub struct Request {
     pub missing: u64,
     /// Most decoded pixels taken, in bytes.
     pub budget: u64,
+    /// The params, the playhead, the document and the timeline it was asked for: a result
+    /// read on another thread goes there or nowhere.
+    asked: Value,
+    frame: u32,
+    origin: u64,
+    scene: usize,
+    opened: Vec<(Opened, Option<(LayerId, ElementId)>)>,
+}
+
+/// What is open for editing above the scene.
+fn opened(s: &Session) -> Vec<(Opened, Option<(LayerId, ElementId)>)> {
+    s.editing.iter().map(|l| (l.open, l.instance)).collect()
 }
 
 /// The slow part of an import, done: ready to go into a document.
@@ -84,7 +99,7 @@ fn not_a_picture(path: &Path) -> EngineError {
 }
 
 /// The run `picked` belongs to, in order, and how many of its numbers have no file.
-fn run_of(picked: &Path) -> Result<(Vec<PathBuf>, u64)> {
+pub(crate) fn run_of(picked: &Path, limit: usize) -> Result<(Vec<PathBuf>, u64)> {
     if !is_image(picked) {
         return Err(not_a_picture(picked));
     }
@@ -97,7 +112,11 @@ fn run_of(picked: &Path) -> Result<(Vec<PathBuf>, u64)> {
     }
     let folder = picked.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let ext = extension(picked);
-    let mut files: Vec<PathBuf> = crate::vfs::list(folder, MAX_LISTED)
+    let listed = crate::vfs::list(folder, limit.saturating_add(1));
+    if listed.len() > limit {
+        return Err(EngineError::Param(format!("{} holds more than {limit} files, too many to be sure of finding the whole sequence: give the pictures as 'paths'", folder.display())));
+    }
+    let mut files: Vec<PathBuf> = listed
         .into_iter()
         .filter(|f| {
             let n = numbered(f);
@@ -128,12 +147,16 @@ fn layer_room(s: &Session) -> Result<()> {
 
 /// The import the params ask for, checked: the run is found, no picture is read.
 pub fn request(s: &Session, p: &Value) -> Result<Request> {
+    // The editor reads the pictures before the command runs: refused here, before that.
+    if let Some(spec) = crate::find_command(ID) {
+        s.group_allows(&spec)?;
+    }
     let step = opt_u32(p, "step")?.unwrap_or(1);
     if !(1..=MAX_STEP).contains(&step) {
         return Err(EngineError::Param(format!("param 'step' must be between 1 and {MAX_STEP}")));
     }
     let (files, missing) = match (opt_str(p, "path")?, p.get("paths").filter(|v| !v.is_null())) {
-        (Some(path), None) => run_of(Path::new(path))?,
+        (Some(path), None) => run_of(Path::new(path), MAX_LISTED)?,
         (None, Some(list)) => {
             let bad = || EngineError::Param("param 'paths' must be a list of picture files".into());
             let list = list.as_array().filter(|a| !a.is_empty()).ok_or_else(bad)?;
@@ -146,7 +169,8 @@ pub fn request(s: &Session, p: &Value) -> Result<Request> {
         }
         _ => return Err(EngineError::Param("give 'path' (one picture of a sequence) or 'paths' (the pictures), one of the two".into())),
     };
-    let room = MAX_FRAME.saturating_sub(s.frame) / step;
+    // `MAX_FRAME` is the last frame, not one past it.
+    let room = (MAX_FRAME + 1).saturating_sub(s.frame) / step;
     if room == 0 {
         return Err(EngineError::State("the playhead is at the end of the timeline: there is no room for a sequence".into()));
     }
@@ -154,7 +178,7 @@ pub fn request(s: &Session, p: &Value) -> Result<Request> {
     let first = files.first().map(PathBuf::as_path).unwrap_or(Path::new(""));
     let name: String = numbered(first).prefix.trim_end_matches([' ', '_', '-', '.', '(']).trim().chars().take(96).collect();
     let name = if name.is_empty() { "Sequence".into() } else { name };
-    Ok(Request { files, name, step, max_frames: room.min(MAX_EMBED_FRAMES), missing, budget: EMBED_BUDGET })
+    Ok(Request { files, name, step, max_frames: room.min(MAX_EMBED_FRAMES), missing, budget: EMBED_BUDGET, asked: p.clone(), frame: s.frame, origin: s.origin, scene: s.scene, opened: opened(s) })
 }
 
 /// One picture, checked from its header before it is decoded. `None`: it does not fit in what
@@ -205,12 +229,38 @@ pub fn prepare(req: &Request, job: Option<&Control>) -> Result<Prepared> {
 }
 
 fn import_image_sequence(s: &mut Session, p: &Value) -> Result<Value> {
-    let req = request(s, p)?;
-    let prepared = match s.staged_sequence.take().filter(|x| x.request == req) {
-        Some(x) => x,
-        None => prepare(&req, s.job.as_deref())?,
+    let prepared = match s.staged_sequence.take() {
+        // Read on another thread: used as it is, or refused. Never read again here.
+        Some(x) => {
+            land(s, &x.request, p)?;
+            x
+        }
+        None => {
+            let req = request(s, p)?;
+            prepare(&req, s.job.as_deref())?
+        }
     };
     apply(s, prepared)
+}
+
+/// Whether pictures read earlier still have their place; the playhead goes back to the frame
+/// the import started at.
+fn land(s: &mut Session, req: &Request, p: &Value) -> Result<()> {
+    let gone = if s.origin != req.origin {
+        Some("another document was opened while the pictures were being read: import them again")
+    } else if s.scene != req.scene || opened(s) != req.opened {
+        Some("another timeline was opened while the pictures were being read: import them again")
+    } else if *p != req.asked {
+        Some("the pictures that were read are for another import: import them again")
+    } else {
+        None
+    };
+    if let Some(why) = gone {
+        return Err(EngineError::State(why.into()));
+    }
+    layer_room(s)?;
+    s.frame = req.frame;
+    Ok(())
 }
 
 /// Puts a prepared sequence in the document.

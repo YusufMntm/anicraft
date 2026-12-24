@@ -169,7 +169,7 @@ fn limits_leave_the_rest_out_and_say_so() {
     }
     let picked = d.0.join("l1.png").display().to_string();
     // Room on the timeline for two pictures of two frames.
-    let mut s = Session { frame: MAX_FRAME - 5, ..Default::default() };
+    let mut s = Session { frame: MAX_FRAME - 3, ..Default::default() };
     let out = run(&mut s, json!({"path": picked, "step": 2}));
     assert_eq!((out["frames"].as_u64(), out["truncated"].as_bool()), (Some(2), Some(true)), "{out}");
     assert_eq!(widths(&s), [1, 2]);
@@ -182,7 +182,7 @@ fn limits_leave_the_rest_out_and_say_so() {
     assert_eq!(cmds_sequence::prepare(&req, None).unwrap().bitmaps.len(), 3);
 
     // The layer limit and the end of the timeline, before anything is read.
-    let mut s = Session { frame: MAX_FRAME - 1, ..Default::default() };
+    let mut s = Session { frame: MAX_FRAME, ..Default::default() };
     assert!(s.execute("file.import_image_sequence", &json!({"path": picked, "step": 2})).is_err());
     let mut s = Session::default();
     let scene = Arc::make_mut(&mut s.doc.scenes[0]);
@@ -192,6 +192,91 @@ fn limits_leave_the_rest_out_and_say_so() {
     }
     let e = cmds_sequence::request(&s, &json!({"path": picked})).unwrap_err().to_string();
     assert!(e.contains("too many layers"), "{e}");
+}
+
+#[test]
+fn the_last_frames_of_the_timeline_take_pictures() {
+    let d = dir("end");
+    png(&d, "e1.png", 1);
+    let picked = png(&d, "e2.png", 2);
+    // `MAX_FRAME` is the last frame: one picture of two frames fits before it, one of one on it.
+    for (frame, step) in [(MAX_FRAME - 1, 2), (MAX_FRAME, 1)] {
+        let mut s = Session { frame, ..Default::default() };
+        assert_eq!(run(&mut s, json!({"path": picked, "step": step}))["frames"], 1);
+        assert_eq!(keys(&s).iter().map(|k| (k.0, k.1)).collect::<Vec<_>>(), [(frame, step)]);
+    }
+}
+
+#[test]
+fn an_open_group_refuses_before_anything_is_read() {
+    let d = dir("group");
+    png(&d, "g1.png", 1);
+    let picked = png(&d, "g2.png", 2);
+    let mut s = Session::default();
+    s.execute("draw.rect", &json!({"x": 10, "y": 10, "w": 20, "h": 20})).unwrap();
+    s.execute("modify.group", &json!({})).unwrap();
+    s.execute("symbol.edit", &json!({})).unwrap();
+    assert!(s.editing_group());
+    let before = snap(&s.doc);
+    let asked = cmds_sequence::request(&s, &json!({"path": picked})).map(|_| ()).unwrap_err().to_string();
+    assert!(asked.contains("group"), "{asked}");
+    // Video has the same place to go wrong.
+    for id in ["file.import_image_sequence", "file.import_video"] {
+        let e = s.execute(id, &json!({"path": picked})).unwrap_err().to_string();
+        assert!(e.contains("group"), "{id}: {e}");
+    }
+    assert_eq!(snap(&s.doc), before);
+}
+
+/// The pictures read as the editor reads them, ahead of the command.
+fn read_ahead(s: &Session, p: &Value) -> cmds_sequence::Prepared {
+    cmds_sequence::prepare(&cmds_sequence::request(s, p).unwrap(), None).unwrap()
+}
+
+#[test]
+fn pictures_read_ahead_are_used_as_read_where_they_were_asked_for() {
+    let d = dir("staged");
+    png(&d, "r1.png", 1);
+    let picked = png(&d, "r2.png", 2);
+    let p = json!({"path": picked});
+    let mut s = Session::default();
+    s.staged_sequence = Some(read_ahead(&s, &p));
+    // The folder changes and the playhead moves while the result waits.
+    png(&d, "r3.png", 3);
+    std::fs::remove_file(d.0.join("r1.png")).unwrap();
+    s.set_frame(7);
+    assert_eq!(run(&mut s, p)["from"], 0);
+    assert_eq!(keys(&s).iter().map(|k| (k.0, k.2)).collect::<Vec<_>>(), [(0, 1), (1, 2)]);
+}
+
+#[test]
+fn pictures_read_for_another_document_or_timeline_are_refused() {
+    let d = dir("moved");
+    png(&d, "n1.png", 1);
+    let picked = png(&d, "n2.png", 2);
+    let p = json!({"path": picked});
+    let changes: [(&str, Value, &str); 2] = [("file.new", json!({"confirm": true}), "another document"), ("scene.new", json!({}), "another timeline")];
+    for (id, params, says) in changes {
+        let mut s = Session::default();
+        let ready = read_ahead(&s, &p);
+        s.execute(id, &params).unwrap();
+        let before = snap(&s.doc);
+        s.staged_sequence = Some(ready);
+        let e = s.execute("file.import_image_sequence", &p).unwrap_err().to_string();
+        assert!(e.contains(says), "{id}: {e}");
+        assert_eq!(snap(&s.doc), before, "{id}");
+    }
+}
+
+#[test]
+fn a_folder_too_full_to_list_is_refused_pointing_to_paths() {
+    let d = dir("full");
+    png(&d, "f1.png", 1);
+    png(&d, "f2.png", 2);
+    let picked = png(&d, "f3.png", 3);
+    assert_eq!(cmds_sequence::run_of(Path::new(&picked), 3).unwrap().0.len(), 3);
+    let e = cmds_sequence::run_of(Path::new(&picked), 2).unwrap_err().to_string();
+    assert!(e.contains("'paths'"), "{e}");
 }
 
 #[test]

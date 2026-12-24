@@ -2,6 +2,7 @@
 // picked file) reads on another thread and then imports in one undo step.
 
 use crate::app::App;
+use crate::sequence_import;
 use egui::{Pos2, Rect, vec2};
 use serde_json::json;
 use std::path::PathBuf;
@@ -36,5 +37,13 @@ fn a_picked_picture_brings_its_sequence_in_behind_a_progress_window() {
     assert_eq!(app.s.timeline().layers.len(), layers + 1);
     app.perform_here("edit.undo", json!({}));
     assert_eq!(app.s.timeline().layers.len(), layers);
+    // Cancel wins, also when every picture was already read.
+    app.perform_here("file.import_image_sequence", json!({"path": dir.join("s2.png").display().to_string()}));
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    sequence_import::cancel(&mut app);
+    frames(&ctx, &mut app, 2);
+    assert!(app.sequence_import.is_none());
+    assert_eq!(app.s.timeline().layers.len(), layers);
+    assert!(!app.s.can_undo());
     let _ = std::fs::remove_dir_all(&dir);
 }
