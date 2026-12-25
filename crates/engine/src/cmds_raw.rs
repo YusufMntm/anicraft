@@ -546,11 +546,13 @@ struct Targets {
     points: Vec<Vec2>,
     segs: Vec<(Cubic, Option<u32>)>,
     dl: Arc<DisplayList>,
+    /// The display list's [`DisplayList::clip_items`].
+    by_clip: Vec<Vec<usize>>,
 }
 
 impl Targets {
     fn shows(&self, clip: Option<u32>, p: Vec2) -> bool {
-        clip.is_none_or(|c| self.dl.clip_contains(c, p))
+        clip.is_none_or(|c| self.dl.clip_contains_in(&self.by_clip, c, p))
     }
 
     /// The point of `c` nearest to `p` that shows, within `radius`. Where a mask hides the
@@ -611,7 +613,7 @@ fn targets(s: &Session, own: &[LayerId], at: &[Vec2], radius: f32, shapes_only: 
         })
         .collect();
     let dl = s.display_list();
-    let mut t = Targets { points: Vec::new(), segs: Vec::new(), dl: dl.clone() };
+    let mut t = Targets { points: Vec::new(), segs: Vec::new(), dl: dl.clone(), by_clip: dl.clip_items() };
     // Each layer's shapes, looked up once something of the layer is near.
     let mut shapes: HashMap<LayerId, HashSet<ElementId>> = HashMap::new();
     let first = dl.items.iter().filter(|i| own.contains(&i.layer));
@@ -642,10 +644,8 @@ fn targets(s: &Session, own: &[LayerId], at: &[Vec2], radius: f32, shapes_only: 
                 t.points.push(q);
             }
         }
-        for k in 0..path.cmds.len().min(MAX_TARGETS) {
-            if !skip_seg(item.layer, item.element, k)
-                && let Some(c) = rawgeom::segment_cubic(&path, k)
-            {
+        for (k, c) in rawgeom::segment_cubics(&path).take_while(|(k, _)| *k < MAX_TARGETS) {
+            if !skip_seg(item.layer, item.element, k) {
                 t.segs.push((rawgeom::transform(&c, &item.transform), item.clip));
             }
         }

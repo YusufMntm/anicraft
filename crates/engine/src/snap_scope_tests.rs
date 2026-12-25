@@ -169,6 +169,28 @@ fn another_layers_artwork_is_snapped_to_where_its_parent_puts_it() {
     assert!(drag_selection(&mut s, instance), "the line shows at x = 100");
 }
 
+/// What moves may follow a parent layer too: it snaps by where the stage shows it.
+#[test]
+fn artwork_on_a_layer_with_a_parent_snaps_by_where_it_shows() {
+    let (mut s, art, instance) = art();
+    let parent = new_layer(&mut s);
+    run(&mut s, "draw.rect", json!({"x": 300, "y": 300, "w": 10, "h": 10, "fill": "#00ff00", "stroke": null}));
+    let lead = s.selection.id_list()[0];
+    new_layer(&mut s);
+    target_line(&mut s, 100.0);
+    run(&mut s, "layer.set_parent", json!({"layer": art.0, "parent": parent}));
+    run(&mut s, "layer.select", json!({"layer": parent}));
+    run(&mut s, "element.select", json!({"ids": [lead]}));
+    run(&mut s, "element.translate", json!({"dx": 30, "dy": 0}));
+    run(&mut s, "layer.select", json!({"layer": art.0}));
+    run(&mut s, "element.select", json!({"ids": [instance]}));
+    assert!((s.selection_bounds().max.x - 50.0).abs() < 1e-3);
+    // Its right edge comes to x = 94, 6 short of the line.
+    let r = run(&mut s, "element.translate", json!({"dx": 44, "dy": 0, "snap": 10}));
+    assert!((r["dx"].as_f64().unwrap() - 50.0).abs() < 1e-3, "{r}");
+    assert!((s.selection_bounds().max.x - 100.0).abs() < 1e-3, "{:?}", s.selection_bounds());
+}
+
 #[test]
 fn choosing_the_scope_is_not_an_edit_and_refuses_what_it_does_not_know() {
     let mut s = Session::default();
