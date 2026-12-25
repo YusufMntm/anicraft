@@ -7110,9 +7110,9 @@ mod pointer_tests {
     }
 
     /// A multi-frame raw move in progress, made with the pointer as a user makes it: the right raw
-    /// rectangle (on keyframes 0 and 2) is pressed and dragged left onto the other, the button
-    /// still down. The stage starts the move on that press, so a release later goes through the
-    /// stage's own release branch.
+    /// rectangle (on keyframes 0 and 2) is marqueed, then pressed and dragged left onto the other,
+    /// the button still down. The stage starts the move on that press, so a release later goes
+    /// through the stage's own release branch.
     struct RawMove {
         app: App,
         ctx: egui::Context,
@@ -7150,6 +7150,19 @@ mod pointer_tests {
         let steps = app.s.history_len();
         let before = app.s.doc.clone();
         let mut t = 1.0;
+        // Select the right shape on both keyframes with a marquee around it (the left shape's
+        // bounds reach left of the marquee, so it stays out). A press on the shape then keeps that
+        // selection: a press on a shape not yet selected would select only its one keyframe's copy.
+        let (corner, far) = (at(320.0, 90.0), at(400.0, 160.0));
+        tick(&ctx, &mut app, &mut t, vec![Event::PointerMoved(corner)]);
+        tick(&ctx, &mut app, &mut t, vec![button(corner, true)]);
+        tick(&ctx, &mut app, &mut t, vec![Event::PointerMoved(far)]);
+        tick(&ctx, &mut app, &mut t, vec![button(far, false)]);
+        for it in &right {
+            assert!(app.onion_ui.sel.contains(it), "the marquee selects the right shape on every keyframe: {it:?}");
+        }
+        // Long enough after the marquee's release that the press is not a double-click.
+        t += 2.0;
         let press = at(360.0, 120.0);
         let mid = at(310.0, 120.0);
         let end = at(260.0, 120.0);
