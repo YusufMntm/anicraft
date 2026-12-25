@@ -10,6 +10,12 @@
   and Free Transform follow the same choice, which is kept between sessions
   (`view.snap_scope`). As before, dragged selections and points snap to shapes, not to symbols,
   groups or text.
+* **Create Classic Tween, Create Shape Tween and Remove Tween act on every selected layer** (#985).
+  Selecting frames across layers and choosing **Insert › Create Classic Tween**,
+  **Insert › Create Shape Tween** or **Insert › Remove Tween** (or from the timeline's menus)
+  now creates or removes tweens on every selected layer whose span meets the selection, in one
+  undo step. **Remove Tween** stays available whenever at least one selected layer has a tween
+  in the selection, leaving layers without tweens unchanged.
 
 ## 0.4.0 (2026-12-19)
 
