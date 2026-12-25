@@ -8,6 +8,12 @@
   playhead, in number order. Gaps in the numbering are counted and reported. One import takes at
   most 2000 pictures, 1 GB of decoded pictures and the room left on the timeline, and says what
   it left out.
+* **Create Classic Tween, Create Shape Tween and Remove Tween act on every selected layer** (#985).
+  Selecting frames across layers and choosing **Insert › Create Classic Tween**,
+  **Insert › Create Shape Tween** or **Insert › Remove Tween** (or from the timeline's menus)
+  now creates or removes tweens on every selected layer whose span meets the selection, in one
+  undo step. **Remove Tween** stays available whenever at least one selected layer has a tween
+  in the selection, leaving layers without tweens unchanged.
 
 ## 0.4.0 (2026-12-19)
 
