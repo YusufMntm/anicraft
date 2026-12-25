@@ -452,6 +452,7 @@ pub(crate) fn enabled(app: &App, id: &str) -> bool {
         return on;
     }
     match id {
+        "file.import" => app.s.active_layer().is_some_and(|layer| !layer.locked && !app.s.timeline().locked_by_folder(layer.id)),
         "edit.undo" => app.s.can_undo(),
         "edit.redo" => app.s.can_redo(),
         "edit.delete" | "edit.duplicate" | "modify.convert_to_symbol" | "modify.convert_to_bitmap" | "modify.break_apart" | "arrange.bring_to_front" | "arrange.send_to_back" => !app.s.selection.is_empty(),
@@ -695,10 +696,17 @@ pub(crate) fn menu_contents(app: &mut App, ui: &mut egui::Ui, top: &str, cmds: &
                 crate::tabs::quit(app);
             }
         }
-        "Edit" if platform::OS != Os::Mac => {
+        "Edit" => {
+            if platform::OS != Os::Mac {
+                ui.separator();
+                if ui_item(ui, tr!("Preferences…"), "Ctrl+U", None) {
+                    app.open_prefs();
+                }
+            }
             ui.separator();
-            if ui_item(ui, tr!("Preferences…"), "Ctrl+U", None) {
-                app.open_prefs();
+            // Next to Preferences, where Animate users look for it (and where the guide points).
+            if ui_item(ui, tr!("Keyboard Shortcuts"), "Ctrl+Alt+Shift+K", None) {
+                app.show_shortcuts = true;
             }
         }
         "View" => {
@@ -859,9 +867,6 @@ pub(crate) fn menu_contents(app: &mut App, ui: &mut egui::Ui, top: &str, cmds: &
             }
             if ui_item(ui, tr!("Command Palette…"), "Ctrl+K", None) {
                 app.palette = Some(crate::dialogs::Palette::default());
-            }
-            if ui_item(ui, tr!("Keyboard Shortcuts"), "Ctrl+Alt+Shift+K", None) {
-                app.show_shortcuts = true;
             }
             ui.separator();
             // (The web build has no folders to show.)
