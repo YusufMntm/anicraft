@@ -137,6 +137,12 @@
   the first time a click with the Selection tool takes one piece of merged drawing that has
   others joined to it, the status bar says that a double-click selects them all. It is said
   once; a preference remembers it.
+* **Moving artwork leaves a faint ghost and hides the selection box** (#592, #586, backlog P-057):
+  dragging a selection with the Selection tool, Free Transform (by its body), Subselection or Edit
+  Multiple Frames now keeps a faint picture of the artwork at its press position underneath the
+  live artwork until you let go. The Selection tool also hides the selection box and raw
+  selection stipple while the button is held (symbol instances and groups show a small unfilled
+  circle at their transformation point instead); Free Transform keeps its box and handles.
 * **Stroke Join applies to corners drawn with Line, Pen and Pencil** (#589, backlog P-058). Merge
   drawing splits strokes at sharp corners into separate pieces so each side can be selected on its
   own, which used to render each piece with end caps instead of the chosen corner join. Contiguous
