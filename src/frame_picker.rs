@@ -108,6 +108,22 @@ impl Default for FramePicker {
     }
 }
 
+impl FramePicker {
+    /// The document shown is another one from here on: its pictures and the copy they were drawn
+    /// from (which holds its bitmaps and sounds) are let go.
+    pub fn forget_document(&mut self) {
+        self.thumbs.clear();
+        self.thumbs_key = None;
+        self.thumbs_doc = None;
+    }
+
+    /// Whether anything of a document is still held for the pictures.
+    #[cfg(test)]
+    pub fn holds_document(&self) -> bool {
+        self.thumbs_doc.is_some() || self.thumbs_key.is_some() || !self.thumbs.is_empty()
+    }
+}
+
 /// The selected symbol instance the panel is for: its symbol, looping and first frame.
 struct Picked {
     symbol: SymbolId,

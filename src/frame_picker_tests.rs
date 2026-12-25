@@ -199,3 +199,18 @@ fn a_new_stage_colour_keeps_the_pictures_and_new_artwork_draws_them_again() {
     let after = drawn(&mut app);
     assert!(after.iter().all(|a| !before.contains(a)), "changed artwork is drawn again");
 }
+
+#[test]
+fn a_closed_document_is_not_held_for_its_pictures() {
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    sample(&mut app).expect("the sample is made");
+    backgrounds(&ctx, &mut app);
+    assert!(app.frame_picker.holds_document(), "pictures of the open document");
+    // Closing the last tab: an empty document takes its place, and the panel lists nothing.
+    crate::tabs::close_active(&mut app);
+    crate::tabs::answer(&mut app, crate::tabs::Answer::Discard);
+    crate::tabs::tick(&mut app, &ctx);
+    assert!(app.s.doc.library.is_empty(), "the document was closed");
+    assert!(!app.frame_picker.holds_document(), "nothing of the closed document is kept");
+}
