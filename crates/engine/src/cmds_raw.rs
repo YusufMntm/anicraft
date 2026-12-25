@@ -11,13 +11,13 @@ use crate::cmds_draw::MAX_EXTENT;
 use crate::merge::{self, Part, mergeable, reach};
 use crate::params::*;
 use crate::{CommandSpec, CutOrigin, EngineError, Result, Session};
-use anicraft_doc::{Element, ElementId, ElementKind, LayerId, Shape};
+use anicraft_doc::{Element, ElementId, ElementKind, LayerId, Shape, evaluate_layer_elements};
 use anicraft_geom::planar::SNAP;
 use anicraft_geom::raw::{self as rawgeom, Cubic};
 use anicraft_geom::walk::cubic_point;
 use anicraft_geom::{Affine, Path, PathCmd, Rect, Vec2, segment_distance};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -535,7 +535,7 @@ fn move_point(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// What a dragged point snapped to (the snap engine's, ADR 0076).
 pub use crate::snap::SnapTo;
-use crate::snap::{ObjectTargets, resolve};
+use crate::snap::{ObjectTargets, SnapScope, resolve};
 
 /// Anchors and segments to snap to, in stage space.
 #[derive(Default)]
@@ -544,27 +544,62 @@ struct Targets {
     segs: Vec<Cubic>,
 }
 
-/// The shapes' anchors and segments, leaving out the anchors `skip_point(id, cmd)` and the
-/// segments `skip_seg(id, cmd)` says move along.
-fn targets(els: &[Arc<Element>], skip_el: impl Fn(ElementId) -> bool, skip_point: impl Fn(ElementId, usize) -> bool, skip_seg: impl Fn(ElementId, usize) -> bool) -> Targets {
+/// The anchors and segments of the artwork the stage shows at the playhead (parents and tweens
+/// applied) on the layers the snap scope takes, `own` being the layers of what moves: only the
+/// outlines within `radius` of one of `at`. `own` goes first, so it is kept when there is too
+/// much to look at. With `shapes_only` (a dragged selection or point), symbols, groups, text and
+/// whatever else is no shape of its own are no targets. Leaves out the anchors
+/// `skip_point(layer, element, cmd)` and the segments
+/// `skip_seg(layer, element, cmd)` says move along.
+fn targets(s: &Session, own: &[LayerId], at: &[Vec2], radius: f32, shapes_only: bool, skip_point: impl Fn(LayerId, ElementId, usize) -> bool, skip_seg: impl Fn(LayerId, ElementId, usize) -> bool) -> Targets {
+    let taken: Vec<LayerId> = s
+        .timeline()
+        .layers
+        .iter()
+        .map(|l| l.id)
+        .filter(|&l| match s.aids.snap_scope {
+            SnapScope::ThisLayer => own.contains(&l),
+            SnapScope::AllVisible => true,
+            // Hidden layers aren't in the display list at all.
+            SnapScope::VisibleUnlocked => s.selectable(l),
+        })
+        .collect();
+    let dl = s.display_list();
     let mut t = Targets::default();
-    for e in els.iter().filter(|e| !skip_el(e.id)) {
-        let ElementKind::Shape(sh) = &e.kind else { continue };
+    // Each layer's shapes, looked up once something of the layer is near.
+    let mut shapes: HashMap<LayerId, HashSet<ElementId>> = HashMap::new();
+    let first = dl.items.iter().filter(|i| own.contains(&i.layer));
+    let rest = dl.items.iter().filter(|i| !own.contains(&i.layer));
+    for item in first.chain(rest).filter(|i| taken.contains(&i.layer)) {
         if t.points.len() + t.segs.len() > MAX_TARGETS {
             break;
         }
-        let mut path = (*sh.path).clone();
+        let pad = item.stroke.as_ref().map_or(0.0, |st| st.reach() * item.transform.mean_scale());
+        let near = item.path.bounds().transformed(&item.transform).inflate(pad + radius);
+        if !at.iter().any(|&p| near.contains(p)) {
+            continue;
+        }
+        if shapes_only {
+            let of_layer = shapes.entry(item.layer).or_insert_with(|| {
+                let shown = s.timeline().layer(item.layer).and_then(|l| evaluate_layer_elements(l, s.frame));
+                shown.map(|(_, els)| els.iter().filter(|e| matches!(e.kind, ElementKind::Shape(_))).map(|e| e.id).collect()).unwrap_or_default()
+            });
+            if !of_layer.contains(&item.element) {
+                continue;
+            }
+        }
+        let mut path = (*item.path).clone();
         path.close_explicitly();
         for (i, q) in path.editable_anchors() {
-            if !skip_point(e.id, i) {
-                t.points.push(e.transform.apply(q));
+            if !skip_point(item.layer, item.element, i) {
+                t.points.push(item.transform.apply(q));
             }
         }
         for k in 0..path.cmds.len().min(MAX_TARGETS) {
-            if !skip_seg(e.id, k)
+            if !skip_seg(item.layer, item.element, k)
                 && let Some(c) = rawgeom::segment_cubic(&path, k)
             {
-                t.segs.push(rawgeom::transform(&c, &e.transform));
+                t.segs.push(rawgeom::transform(&c, &item.transform));
             }
         }
     }
@@ -609,7 +644,7 @@ fn snap_point(s: &Session, els: &[Arc<Element>], to: Vec2, radius: f32, moving: 
             segs.extend(i.into_iter().chain(o).map(|k| (e.id, k)));
         }
     }
-    let t = targets(els, |_| false, |id, c| moving.contains(&(id, c)), |id, k| segs.contains(&(id, k)));
+    let t = targets(s, &[s.layer], &[to], radius, true, |l, id, c| l == s.layer && moving.contains(&(id, c)), |l, id, k| l == s.layer && segs.contains(&(id, k)));
     resolve(s, to, radius, Some(&t))
 }
 
@@ -624,21 +659,10 @@ pub(crate) fn snap_drawn(s: &Session, p: Vec2, radius: f32, moving: bool) -> Opt
     if !s.style.snap_objects {
         return resolve(s, p, radius, None);
     }
-    let dl = s.display_list();
-    let mut t = Targets::default();
-    for item in dl.items.iter().filter(|i| !(moving && s.selection.contains(i.layer, i.element))) {
-        if t.points.len() + t.segs.len() > MAX_TARGETS {
-            break;
-        }
-        let pad = item.stroke.as_ref().map_or(0.0, |st| st.reach() * item.transform.mean_scale());
-        if !item.path.bounds().transformed(&item.transform).inflate(pad + radius).contains(p) {
-            continue;
-        }
-        let mut path = (*item.path).clone();
-        path.close_explicitly();
-        t.points.extend(path.editable_anchors().into_iter().map(|(_, q)| item.transform.apply(q)));
-        t.segs.extend((0..path.cmds.len().min(MAX_TARGETS)).filter_map(|k| rawgeom::segment_cubic(&path, k)).map(|c| rawgeom::transform(&c, &item.transform)));
-    }
+    let skip = |l, id, _| moving && s.selection.contains(l, id);
+    // "This layer": the selection's layers while it is what moves, else the active one.
+    let own = if moving { s.selected_layers() } else { vec![s.layer] };
+    let t = targets(s, &own, &[p], radius, false, skip, skip);
     resolve(s, p, radius, Some(&t))
 }
 
@@ -671,10 +695,10 @@ pub(crate) fn snap_selection(s: &Session, radius: f32, from: Option<Vec2>) -> Op
     if candidates.is_empty() {
         return None;
     }
-    // What stays put on the layers the selection is on (ADR 0044).
+    // What stays put on the layers the snap scope takes (ADR 0044, 0076).
     let t = s.style.snap_objects.then(|| {
-        let rest: Vec<Arc<Element>> = s.selected_layers().into_iter().flat_map(|l| s.elements_on(l).into_iter().filter(move |e| !s.selection.contains(l, e.id))).collect();
-        targets(&rest, |_| false, |_, _| false, |_, _| false)
+        let skip = |l, id, _| s.selection.contains(l, id);
+        targets(s, &s.selected_layers(), &candidates, radius, true, skip, skip)
     });
     let t = t.as_ref().map(|t| t as &dyn ObjectTargets);
     candidates

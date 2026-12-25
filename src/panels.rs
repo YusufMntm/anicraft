@@ -880,6 +880,7 @@ pub(crate) fn properties(app: &mut App, ui: &mut egui::Ui) {
             if on != app.s.style.snap_objects {
                 app.run("draw.snap_to_objects", json!({"on": on}));
             }
+            snap_scope_row(app, ui);
             // What several selected objects turn and scale about (ADR 0109, #296).
             if app.tool == Tool::Transform {
                 transform_origin_row(app, ui);
@@ -1048,6 +1049,39 @@ fn transform_origin_row(app: &mut App, ui: &mut egui::Ui) {
             .response
             .on_hover_text(tip)
             .set_name(tr!("Transform about"));
+    });
+}
+
+/// A snapping scope's name (also View › Snapping's items).
+pub(crate) fn snap_scope_label(scope: anicraft_engine::SnapScope) -> &'static str {
+    use anicraft_engine::SnapScope;
+    match scope {
+        SnapScope::ThisLayer => tr!("This layer"),
+        SnapScope::AllVisible => tr!("All visible layers"),
+        SnapScope::VisibleUnlocked => tr!("Visible unlocked layers"),
+    }
+}
+
+/// Which layers' artwork Snap to Objects looks at (`view.snap_scope`); off while snapping is.
+fn snap_scope_row(app: &mut App, ui: &mut egui::Ui) {
+    let current = app.s.aids.snap_scope;
+    row_prose(ui, tr!("Snap scope"), |ui| {
+        ui.add_enabled_ui(app.s.style.snap_objects, |ui| {
+            egui::ComboBox::from_id_salt("prop_snap_scope")
+                .selected_text(snap_scope_label(current))
+                .width(ui.available_width().min(220.0))
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for scope in anicraft_engine::SnapScope::ALL {
+                        if ui.selectable_label(scope == current, snap_scope_label(scope)).clicked() && scope != current {
+                            app.run("view.snap_scope", json!({"scope": scope.key()}));
+                        }
+                    }
+                })
+                .response
+                .on_hover_text(tr!("Which layers' artwork Snap to objects looks at"))
+                .set_name(tr!("Snap scope"));
+        });
     });
 }
 
@@ -4658,5 +4692,40 @@ mod tests {
         let gradient = fill_value(Some(&s.style.fill_paint()));
         let none = fill_value(None);
         assert!(none != solid && solid != gradient && none != gradient);
+    }
+
+    /// #947: the snapping scope is a named dropdown under Snap to objects, off while snapping
+    /// is off, and it is operated through the accessibility tree as a screen reader does.
+    #[test]
+    fn the_snapping_scope_is_chosen_under_snap_to_objects() {
+        use egui::accesskit::{Action, ActionRequest, Node, NodeId, TreeId};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), Some(std::path::PathBuf::from("unused.png")));
+        app.show_panel(crate::dock::Panel::Properties);
+        let run = |app: &mut App, events: Vec<egui::Event>| {
+            let mut nodes: Vec<(NodeId, Node)> = Vec::new();
+            let mut events = Some(events);
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1400.0))), events: events.take().unwrap_or_default(), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+                out.textures_delta.clear();
+                nodes = out.platform_output.accesskit_update.expect("the accessibility tree").nodes;
+            }
+            nodes
+        };
+        let find = |nodes: &[(NodeId, Node)], name: &str| nodes.iter().find(|(_, n)| !matches!(n.role(), egui::accesskit::Role::Label | egui::accesskit::Role::TextRun) && (n.label() == Some(name) || n.value() == Some(name))).map(|(id, n)| (*id, n.clone()));
+        let press = |id: NodeId| vec![egui::Event::AccessKitActionRequest(ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: id, data: None })];
+        let t = run(&mut app, Vec::new());
+        let (id, node) = find(&t, "Snap scope").expect("the dropdown, by name");
+        assert!(!node.is_disabled() && node.supports_action(Action::Focus), "reached by keyboard");
+        let t = run(&mut app, press(id));
+        let (option, _) = find(&t, "This layer").expect("its choices");
+        assert!(find(&t, "Visible unlocked layers").is_some());
+        run(&mut app, press(option));
+        assert_eq!(app.s.aids.snap_scope.key(), "layer");
+        app.run("draw.snap_to_objects", json!({"on": false}));
+        let t = run(&mut app, Vec::new());
+        assert!(find(&t, "Snap scope").expect("still there").1.is_disabled());
     }
 }
