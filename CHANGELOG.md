@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+* **Document Settings from the stage menu** (#1023, reported by viktorbob). Right-click an empty
+  spot of the stage and choose **Document Settings** (also Modify › Document Settings, Ctrl+J).
+
 ## 0.4.0 (2026-12-19)
 
 * Brush strokes respond to shared tablet pressure on Windows, macOS, X11, Xwayland,
