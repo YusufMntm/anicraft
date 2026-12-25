@@ -271,3 +271,76 @@ fn the_moving_layers_are_kept_when_another_layer_has_too_much_to_look_at() {
     assert!(!draw_point(&mut s), "nothing of its own: the zigzag alone is too much");
     assert_ne!(s.layer.0, top);
 }
+
+/// A mask layer showing x < `edge`, y < 180 (so not over the raw line of "Art") over a masked layer with `draw`'s artwork, above "Art".
+fn masked(edge: i32, draw: impl Fn(&mut Session)) -> (Session, u64) {
+    let (mut s, art, instance) = art();
+    let below = new_layer(&mut s);
+    draw(&mut s);
+    let mask = new_layer(&mut s);
+    run(&mut s, "draw.rect", json!({"x": -500, "y": -500, "w": 500 + edge, "h": 680, "fill": "#000000", "stroke": null, "object": true}));
+    run(&mut s, "layer.set_properties", json!({"layer": mask, "type": "mask"}));
+    run(&mut s, "layer.set_properties", json!({"layer": below, "type": "masked"}));
+    assert!(s.display_list().items.iter().any(|i| i.layer == LayerId(below) && i.clip.is_some()), "the artwork is masked");
+    run(&mut s, "layer.select", json!({"layer": art.0}));
+    run(&mut s, "edit.deselect", json!({}));
+    (s, instance)
+}
+
+#[test]
+fn what_a_mask_hides_is_no_target_and_the_part_it_shows_is() {
+    // A line at x = 100 with an end at (100, 0), wholly hidden, then wholly shown.
+    let line = |s: &mut Session| {
+        run(s, "draw.line", json!({"x0": 100, "y0": 0, "x1": 100, "y1": 150, "stroke": "#0000ff"}));
+    };
+    for (edge, shown) in [(60, false), (300, true)] {
+        let (mut s, instance) = masked(edge, line);
+        assert_eq!(drag_selection(&mut s, instance), shown, "selection, mask to {edge}");
+        assert_eq!(drag_point(&mut masked(edge, line).0), shown, "point, mask to {edge}");
+        assert_eq!(draw_point(&mut masked(edge, line).0), shown, "drawing, mask to {edge}");
+    }
+    // A level line at y = 3 that the mask shows up to x = 90: straight below (94, 0) it is
+    // hidden, and what is left of x = 90 is still within reach.
+    let level = |s: &mut Session| {
+        run(s, "draw.line", json!({"x0": -300, "y0": 3, "x1": 400, "y1": 3, "stroke": "#0000ff"}));
+    };
+    // Only the masked layer is looked at: the mask layer's own edge is a target too.
+    let snap = |edge| {
+        let mut s = masked(edge, level).0;
+        s.layer = s.timeline().layers[1].id;
+        run(&mut s, "view.snap_scope", json!({"scope": "layer"}));
+        run(&mut s, "draw.snap", json!({"x": 94, "y": 0, "snap": 10}))
+    };
+    let r = snap(90);
+    let (x, y) = (r["x"].as_f64().unwrap(), r["y"].as_f64().unwrap());
+    assert!(!r["snapped"].is_null() && (y - 3.0).abs() < 0.01 && (88.0..=90.0).contains(&x), "{r}");
+    let r = snap(80);
+    assert!(r["snapped"].is_null(), "what shows is out of reach: {r}");
+}
+
+#[test]
+fn a_corner_does_not_snap_to_where_it_was_once_its_path_is_cut_at_a_junction() {
+    let mut s = Session::default();
+    run(&mut s, "draw.rect", json!({"x": 0, "y": 0, "w": 100, "h": 100, "fill": "#ff0000", "stroke": null, "object": false}));
+    run(&mut s, "draw.line", json!({"x0": 50, "y0": -80, "x1": 50, "y1": 0, "stroke": "#000000", "object": false}));
+    run(&mut s, "edit.deselect", json!({}));
+    let _ = s.display_list();
+    let r = run(&mut s, "raw.move_point", json!({"x": 100, "y": 0, "to_x": 106, "to_y": 0, "snap": 10, "merge": false}));
+    assert!(r["snapped"].is_null() && (r["x"].as_f64().unwrap() - 106.0).abs() < 1e-3, "{r}");
+}
+
+#[test]
+fn artwork_that_follows_the_dragged_object_does_not_attract_it() {
+    for follows in [true, false] {
+        let (mut s, art, instance) = art();
+        let child = new_layer(&mut s);
+        target_line(&mut s, if follows { 26.0 } else { 126.0 });
+        if follows {
+            run(&mut s, "layer.set_parent", json!({"layer": child, "parent": art.0}));
+        }
+        run(&mut s, "layer.select", json!({"layer": art.0}));
+        run(&mut s, "element.select", json!({"ids": [instance]}));
+        let r = run(&mut s, "element.translate", json!({"dx": 100, "dy": 0, "snap": 10, "from": [120, 0]}));
+        assert_eq!(r["snapped"].is_null(), follows, "{r}");
+    }
+}
