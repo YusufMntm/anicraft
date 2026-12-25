@@ -671,7 +671,7 @@ fn registry_items(app: &mut App, ui: &mut egui::Ui, top: &str, cmds: &[CommandSp
 }
 
 /// View › Snapping's snapping scope: one of three is on (`view.snap_scope`).
-fn snap_scope_items(app: &mut App, ui: &mut egui::Ui) {
+pub(crate) fn snap_scope_items(app: &mut App, ui: &mut egui::Ui) {
     use egui::accesskit::{Role, Toggled};
     for scope in anicraft_engine::SnapScope::ALL {
         let on = scope == app.s.aids.snap_scope;
