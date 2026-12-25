@@ -26,6 +26,7 @@ fn a_picked_picture_brings_its_sequence_in_behind_a_progress_window() {
         std::fs::write(dir.join(format!("s{n}.png")), png.png.as_slice()).unwrap();
     }
     let layers = app.s.timeline().layers.len();
+    crate::start::open(&mut app);
     app.perform_here("file.import_image_sequence", json!({"path": dir.join("s2.png").display().to_string()}));
     assert!(app.sequence_import.is_some() && app.modal_open(), "the progress window is up");
     assert_eq!(app.s.timeline().layers.len(), layers, "nothing changes while it reads");
@@ -35,8 +36,10 @@ fn a_picked_picture_brings_its_sequence_in_behind_a_progress_window() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert_eq!(app.s.timeline().layers.len(), layers + 1);
+    assert!(app.start.is_none(), "the document is shown, not the start screen");
     app.perform_here("edit.undo", json!({}));
     assert_eq!(app.s.timeline().layers.len(), layers);
+    crate::start::open(&mut app);
     // Cancel wins, also when every picture was already read.
     app.perform_here("file.import_image_sequence", json!({"path": dir.join("s2.png").display().to_string()}));
     std::thread::sleep(std::time::Duration::from_secs(2));
@@ -45,5 +48,6 @@ fn a_picked_picture_brings_its_sequence_in_behind_a_progress_window() {
     assert!(app.sequence_import.is_none());
     assert_eq!(app.s.timeline().layers.len(), layers);
     assert!(!app.s.can_undo());
+    assert!(app.start.is_some(), "nothing came in: the start screen stays");
     let _ = std::fs::remove_dir_all(&dir);
 }

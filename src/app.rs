@@ -4059,6 +4059,8 @@ impl App {
                 self.status_ok(said);
             }
             "file.import_image_sequence" => {
+                // From the start screen's menus: the document with the new layer is what to see.
+                self.start = None;
                 let n = v["frames"].as_u64().unwrap_or(0);
                 let from = v["from"].as_u64().unwrap_or(0) + 1;
                 let mut said = trn!("{n} picture is on a new layer from frame {from}. {undo} to undo.", "{n} pictures are on a new layer from frame {from}. {undo} to undo.", n, from = from, undo = self.undo_key());
