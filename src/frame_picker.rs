@@ -19,7 +19,7 @@ use crate::a11y::{self, Named};
 use crate::app::App;
 use crate::prefs::ThumbnailBackground;
 use crate::theme::{T, TARGET, THUMB_CHECKER, THUMB_DARK, THUMB_LIGHT, Type, color, font, text, to_color32};
-use anicraft_engine::doc::{ElementKind, LoopMode, Rgba, SymbolId, SymbolKind};
+use anicraft_engine::doc::{Document, ElementKind, LoopMode, Rgba, SymbolId, SymbolKind};
 use anicraft_engine::{StateId, geom};
 use egui::{Key, Rect, Role, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::{Value, json};
@@ -92,6 +92,9 @@ pub struct FramePicker {
     /// Pictures of the listed symbol's frames, and what they were drawn for.
     thumbs: HashMap<u32, egui::TextureHandle>,
     thumbs_key: Option<(StateId, SymbolId, u32)>,
+    /// The document at that state (cheap: a persistent tree), to tell a new Stage colour from
+    /// an edit that changes the pictures.
+    thumbs_doc: Option<Document>,
     /// The frame to move keyboard focus to on the next repaint.
     focus: Option<u32>,
     /// Times the list was asked for (tests: it is not per repaint).
@@ -101,7 +104,7 @@ pub struct FramePicker {
 
 impl Default for FramePicker {
     fn default() -> FramePicker {
-        FramePicker { view: View::default(), create_keyframe: false, keys_only: false, size: SIZE_DEFAULT, pinned: None, from: 0, listing: None, thumbs: HashMap::new(), thumbs_key: None, focus: None, #[cfg(test)] listed: 0 }
+        FramePicker { view: View::default(), create_keyframe: false, keys_only: false, size: SIZE_DEFAULT, pinned: None, from: 0, listing: None, thumbs: HashMap::new(), thumbs_key: None, thumbs_doc: None, focus: None, #[cfg(test)] listed: 0 }
     }
 }
 
@@ -135,6 +138,17 @@ fn listing(app: &mut App, symbol: SymbolId) -> Option<&Listing> {
         app.frame_picker.listing = Some(Listing { key, name: sym.name.clone(), kind: sym.kind, total, rows, next, bounds: anicraft_engine::doc::symbol_box(&app.s.doc, sym) });
     }
     app.frame_picker.listing.as_ref()
+}
+
+/// Whether `now` is `was` but for the Stage colour, which no picture holds. The documents are
+/// compared only when that colour changed, so other edits cost nothing more.
+fn only_stage_colour_differs(was: &Document, now: &Document) -> bool {
+    if was.stage.background == now.stage.background {
+        return false;
+    }
+    let mut was = was.clone();
+    was.stage.background = now.stage.background;
+    was == *now
 }
 
 /// A picture of frame `frame` of `symbol`, `px` pixels a side, framed on `bounds`.
@@ -172,7 +186,22 @@ fn paint_background(p: &egui::Painter, r: Rect, choice: ThumbnailBackground, sta
     let (cols, rows) = ((r.width() / CHECK).ceil() as usize, (r.height() / CHECK).ceil() as usize);
     for (x, y) in (0..cols).flat_map(|x| (0..rows).map(move |y| (x, y))).filter(|(x, y)| (x + y) % 2 == 1) {
         let square = Rect::from_min_size(r.min + vec2(x as f32, y as f32) * CHECK, vec2(CHECK, CHECK));
-        p.rect_filled(square.intersect(r), T.rc(), THUMB_CHECKER[1]);
+        // Square but for the picture's own corners, which are rounded as the base is.
+        let (left, top, right, bottom) = (x == 0, y == 0, x + 1 == cols, y + 1 == rows);
+        let (rc, mut corners) = (egui::CornerRadius::from(T.rc()), egui::CornerRadius::ZERO);
+        if left && top {
+            corners.nw = rc.nw;
+        }
+        if right && top {
+            corners.ne = rc.ne;
+        }
+        if left && bottom {
+            corners.sw = rc.sw;
+        }
+        if right && bottom {
+            corners.se = rc.se;
+        }
+        p.rect_filled(square.intersect(r), corners, THUMB_CHECKER[1]);
     }
 }
 
@@ -336,8 +365,12 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
     let px = ((edge * ui.ctx().pixels_per_point().clamp(0.5, 4.0)).round() as u32).clamp(8, MAX_THUMB_PX);
     let tkey = Some((app.s.state, symbol, px));
     if app.frame_picker.thumbs_key != tkey {
-        app.frame_picker.thumbs.clear();
+        let same_size = app.frame_picker.thumbs_key.is_some_and(|k| (k.1, k.2) == (symbol, px));
+        if !(same_size && app.frame_picker.thumbs_doc.as_ref().is_some_and(|was| only_stage_colour_differs(was, &app.s.doc))) {
+            app.frame_picker.thumbs.clear();
+        }
         app.frame_picker.thumbs_key = tkey;
+        app.frame_picker.thumbs_doc = Some(app.s.doc.clone());
     }
     // Leave room for the pager under the frames.
     let pager = app.frame_picker.from > 0 || next.is_some();

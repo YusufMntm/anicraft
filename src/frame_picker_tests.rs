@@ -176,3 +176,26 @@ fn the_background_is_the_stage_until_chosen_and_an_unknown_one_reads_as_the_stag
     assert_eq!(unknown.thumbnail_background, ThumbnailBackground::Stage);
     assert!(unknown.timeline_short_rows, "the other preferences are kept");
 }
+
+#[test]
+fn a_new_stage_colour_keeps_the_pictures_and_new_artwork_draws_them_again() {
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    let symbol = sample(&mut app).expect("the sample is made");
+    app.frame_picker.pinned = Some(symbol);
+    let drawn = |app: &mut App| {
+        backgrounds(&ctx, app);
+        let mut ids: Vec<(u32, egui::TextureId)> = app.frame_picker.thumbs.iter().map(|(f, t)| (*f, t.id())).collect();
+        ids.sort_by_key(|(f, _)| *f);
+        ids
+    };
+    let before = drawn(&mut app);
+    app.run("doc.set_stage", json!({"background": "#2040c0"})).expect("the stage takes a colour");
+    assert_eq!(drawn(&mut app), before, "the same pictures on the new colour");
+    app.run("symbol.edit", json!({})).expect("the symbol opens");
+    app.run("edit.select_all", json!({})).expect("its artwork is selected");
+    app.run("element.set_transform", json!({"sy": 3.0})).expect("the artwork changes");
+    app.run("symbol.exit", json!({"all": true})).expect("back to the scene");
+    let after = drawn(&mut app);
+    assert!(after.iter().all(|a| !before.contains(a)), "changed artwork is drawn again");
+}
