@@ -5360,22 +5360,28 @@ impl App {
                 self.drag = Drag::None;
             }
         }
+        // Changing tool ends a move drag as a release would (stage.rs), whether or not a ghost is
+        // showing: an Alt-drag copy shows none. Moved raw shapes float over what they landed on,
+        // or on several keyframes merge where they landed (onion::drag_end). Each path closes the
+        // gesture exactly once.
+        if self.tool != self.last_tool && stage::is_move_drag(self.drag) {
+            match self.drag {
+                Drag::Move { .. } | Drag::SnapMove { .. } => {
+                    self.drop_raw();
+                    self.s.end_gesture();
+                }
+                // onion::drag_end closes the gesture itself.
+                Drag::MultiMove { .. } | Drag::MultiTransform { .. } => crate::onion::drag_end(self),
+                _ => self.s.end_gesture(),
+            }
+            self.drag = Drag::None;
+            self.snap_ring = None;
+            self.xf.drag = None;
+        }
+        // The ghost is visual only: it clears once its move has ended.
         if let Some(g) = &self.move_ghost
             && (!stage::is_move_drag(self.drag) || self.tool != self.last_tool || self.playing || self.s.scene != g.scene || self.s.frame != g.frame)
         {
-            if self.tool != self.last_tool && stage::is_move_drag(self.drag) {
-                // As a release would (stage.rs): moved raw shapes float over what they landed on,
-                // or on several keyframes merge where they landed (onion::drag_end).
-                match self.drag {
-                    Drag::Move { .. } | Drag::SnapMove { .. } => self.drop_raw(),
-                    Drag::MultiMove { .. } | Drag::MultiTransform { .. } => crate::onion::drag_end(self),
-                    _ => {}
-                }
-                self.s.end_gesture();
-                self.drag = Drag::None;
-                self.snap_ring = None;
-                self.xf.drag = None;
-            }
             self.move_ghost = None;
         }
         crate::lasso::upkeep(self);
