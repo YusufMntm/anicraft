@@ -385,6 +385,7 @@ fn erase_all_inside_a_classic_tween_keeps_the_tweens_start() {
         assert!(layer.keyframe_at(5).unwrap().elements.is_empty());
         assert_eq!(layer.keyframe_at(10).unwrap().elements.len(), 1);
     }
+}
 
 /// #985: Create Classic Tween and Create Shape Tween act on every selected layer whose span
 /// meets the selected frames, skipping folders and layers with no keyframe in range, in one
