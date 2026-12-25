@@ -7109,30 +7109,33 @@ mod pointer_tests {
         assert_eq!(pivots_after, 0, "drag-only pivot circle hides on release");
     }
 
-    /// Elements on the keyframe that starts at `frame`, summed over the layers.
-    fn pieces_on(app: &App, frame: u32) -> usize {
-        app.s.timeline().layers.iter().filter_map(|l| l.keyframe_starting_at(frame).and_then(|i| l.keyframes.get(i))).map(|k| k.elements.len()).sum()
+    /// A multi-frame raw move in progress, made with the pointer as a user makes it: the right raw
+    /// rectangle (on keyframes 0 and 2) is pressed and dragged left onto the other, the button
+    /// still down. The stage starts the move on that press, so a release later goes through the
+    /// stage's own release branch.
+    struct RawMove {
+        app: App,
+        ctx: egui::Context,
+        t: f64,
+        /// The undo steps and the document before the move.
+        steps: usize,
+        before: anicraft_engine::doc::Document,
+        /// The document with the move still in progress, before its finish merges anything.
+        unmerged: anicraft_engine::doc::Document,
+        /// Where the pointer is when the move is finished.
+        end: Pos2,
     }
 
-    /// After a multi-frame raw move is finished as a release does, on keyframes 0 and 2 the moved
-    /// pieces have merged where they landed (fewer pieces than `moved`, the counts before the tool
-    /// change), and no shape is left out to the right of the left one.
-    fn assert_merged_on_both_keyframes(app: &mut App, moved: [usize; 2]) {
-        for (i, frame) in [0_u32, 2].into_iter().enumerate() {
-            let now = pieces_on(app, frame);
-            assert!(now < moved[i], "the shapes merged where they landed on frame {frame}: {} → {now}", moved[i]);
-            let shown = crate::onion::items(app);
-            let on_frame: Vec<_> = shown.iter().filter(|(it, _)| it.frame == frame).collect();
-            assert!(!on_frame.is_empty() && on_frame.iter().all(|(_, b)| b.max.x < 320.0), "frame {frame} keeps only the left shape's span");
-        }
+    fn tick(ctx: &egui::Context, app: &mut App, t: &mut f64, events: Vec<Event>) {
+        *t += 0.05;
+        run_frame(ctx, app, *t, events);
     }
 
-    /// Two raw rectangles, the right one (`min.x > 320`) on keyframes 0 and 2, and a multi-frame
-    /// move of that right one dragged left onto the other, still in progress. `copied` is an
-    /// Alt-drag copy, which shows no ghost. Returns the app, its context, its step count and the
-    /// document before the move.
-    fn multi_frame_raw_move_in_progress(copied: bool) -> (App, egui::Context, usize, anicraft_engine::doc::Document) {
-        let (mut app, ctx, _at) = scene();
+    /// `copied` is an Alt-drag copy, which shows no ghost: the ghost is cleared by hand, as the
+    /// copy would have left it, because a multi-frame drag through Select does not reach the
+    /// copy path.
+    fn raw_move_in_progress(copied: bool) -> RawMove {
+        let (mut app, ctx, at) = scene();
         // A second raw rectangle to the right of the first, then a second keyframe holding both.
         app.run("draw.rect", json!({"x": 330, "y": 100, "w": 60, "h": 40, "fill": "#00ff00", "stroke": "#000000", "stroke_width": 3}));
         app.run("edit.deselect", json!({}));
@@ -7144,18 +7147,59 @@ mod pointer_tests {
         let right: Vec<_> = crate::onion::items(&mut app).iter().filter(|(_, b)| b.min.x > 320.0).map(|(it, _)| *it).collect();
         assert!(right.iter().any(|it| it.frame == 0) && right.iter().any(|it| it.frame == 2), "the right shape on both keyframes: {right:?}");
 
-        // A multi-frame move in progress: pressed on the right shape, dragged left onto the left one.
         let steps = app.s.history_len();
         let before = app.s.doc.clone();
-        let sp = pos2(360.0, 120.0);
-        app.s.begin_gesture("Move");
-        app.onion_ui.sel = right;
-        app.drag = Drag::MultiMove { last: sp };
-        app.move_ghost = capture_move_ghost(&app, true, false, copied);
-        let mut last = sp;
-        crate::onion::drag_to(&mut app, &mut last, pos2(310.0, 120.0));
-        crate::onion::drag_to(&mut app, &mut last, pos2(260.0, 120.0));
-        (app, ctx, steps, before)
+        let mut t = 1.0;
+        let press = at(360.0, 120.0);
+        let mid = at(310.0, 120.0);
+        let end = at(260.0, 120.0);
+        tick(&ctx, &mut app, &mut t, vec![Event::PointerMoved(press)]);
+        tick(&ctx, &mut app, &mut t, vec![button(press, true)]);
+        tick(&ctx, &mut app, &mut t, vec![Event::PointerMoved(mid)]);
+        tick(&ctx, &mut app, &mut t, vec![Event::PointerMoved(end)]);
+        assert!(matches!(app.drag, Drag::MultiMove { .. }), "the press on the right shape starts a multi-frame move: {:?}", app.drag);
+        if copied {
+            app.move_ghost = None;
+        }
+        let unmerged = app.s.doc.clone();
+        RawMove { app, ctx, t, steps, before, unmerged, end }
+    }
+
+    /// Changing tool to the Pen, as the user does mid-drag: the tool-change path of the frame.
+    fn finish_by_tool_change(m: &mut RawMove) {
+        m.app.tool = Tool::Pen;
+        tick(&m.ctx, &mut m.app, &mut m.t, Vec::new());
+    }
+
+    /// The button let go where the pointer was: the stage's release branch.
+    fn finish_by_release(m: &mut RawMove) {
+        let end = m.end;
+        tick(&m.ctx, &mut m.app, &mut m.t, vec![button(end, false)]);
+    }
+
+    /// After a multi-frame raw move is finished, on keyframes 0 and 2 the left shape's span holds
+    /// (no shape is left out to the right of it), and the finish changed the document from the
+    /// move still in progress: the merge ran. A skipped merge leaves the document as it was.
+    fn assert_merged_on_both_keyframes(app: &mut App, unmerged: &anicraft_engine::doc::Document) {
+        for frame in [0_u32, 2] {
+            let shown = crate::onion::items(app);
+            let on_frame: Vec<_> = shown.iter().filter(|(it, _)| it.frame == frame).collect();
+            assert!(!on_frame.is_empty() && on_frame.iter().all(|(_, b)| b.max.x < 320.0), "frame {frame} keeps only the left shape's span");
+        }
+        assert!(app.s.doc != *unmerged, "the finish merged the moved shapes where they landed: the document changed from the move in progress");
+    }
+
+    /// The same move, from an identical setup, finished by the button's release instead of a tool
+    /// change: the two documents match, so a tool change finishes a move as a release does.
+    fn assert_same_document_as_release(tool_changed: &RawMove, copied: bool) {
+        let mut released = raw_move_in_progress(copied);
+        assert!(released.unmerged == tool_changed.unmerged, "the identical setups match before the finish");
+        finish_by_release(&mut released);
+        assert_eq!(released.app.drag, Drag::None, "the release finishes the drag");
+        assert!(!released.app.s.in_gesture(), "the release closes the move's step");
+        assert_eq!(released.app.s.history_len(), released.steps + 1, "the release makes the move one undo step");
+        assert_merged_on_both_keyframes(&mut released.app, &released.unmerged);
+        assert!(released.app.s.doc == tool_changed.app.s.doc, "a tool change leaves the same document as a release");
     }
 
     /// Changing tool during a multi-frame raw move finishes it as a release does: the moved raw
@@ -7164,51 +7208,49 @@ mod pointer_tests {
     /// before the move. Before, the tool change dropped the drag without merging.
     #[test]
     fn changing_tool_during_a_multi_frame_raw_move_finishes_it_like_a_release() {
-        let (mut app, ctx, steps, before) = multi_frame_raw_move_in_progress(false);
-        assert!(app.move_ghost.is_some(), "the move's ghost is showing");
-        let moved = [pieces_on(&app, 0), pieces_on(&app, 2)];
+        let mut m = raw_move_in_progress(false);
+        assert!(m.app.move_ghost.is_some(), "the move's ghost is showing");
 
         // Switching tool mid-drag finishes the move.
-        app.tool = Tool::Pen;
-        run_frame(&ctx, &mut app, 1.0, Vec::new());
-        assert_eq!(app.drag, Drag::None, "the drag is finished");
-        assert!(app.move_ghost.is_none(), "the ghost is cleared");
-        assert!(!app.s.in_gesture(), "the move's step is closed");
-        assert_eq!(app.s.history_len(), steps + 1, "the move is one undo step");
-        assert_merged_on_both_keyframes(&mut app, moved);
+        finish_by_tool_change(&mut m);
+        assert_eq!(m.app.drag, Drag::None, "the drag is finished");
+        assert!(m.app.move_ghost.is_none(), "the ghost is cleared");
+        assert!(!m.app.s.in_gesture(), "the move's step is closed");
+        assert_eq!(m.app.s.history_len(), m.steps + 1, "the move is one undo step");
+        assert_merged_on_both_keyframes(&mut m.app, &m.unmerged);
+        assert_same_document_as_release(&m, false);
 
         // A release after the tool change finishes nothing more.
-        run_frame(&ctx, &mut app, 2.0, vec![button(pos2(360.0, 120.0), false)]);
-        assert_eq!(app.drag, Drag::None, "the release leaves no drag");
-        assert_eq!(app.s.history_len(), steps + 1, "the release adds no undo step");
+        finish_by_release(&mut m);
+        assert_eq!(m.app.drag, Drag::None, "the release leaves no drag");
+        assert_eq!(m.app.s.history_len(), m.steps + 1, "the release adds no undo step");
 
         // One undo takes the whole move back.
-        app.run("edit.undo", json!({}));
-        assert!(app.s.doc == before, "one undo restores the document from before the move");
+        m.app.run("edit.undo", json!({}));
+        assert!(m.app.s.doc == m.before, "one undo restores the document from before the move");
     }
 
-    /// The same finish with no ghost to clear, as an Alt-drag copy has (`copied`, so
-    /// `capture_move_ghost` gives none): a tool change still merges the moved shapes where they
-    /// land on each keyframe, in one undo step, and a release after it adds nothing.
+    /// The same finish with no ghost to clear, as an Alt-drag copy has (`copied`): a tool change
+    /// still merges the moved shapes where they land on each keyframe, in one undo step, matches a
+    /// release from the same setup, and a release after it adds nothing.
     #[test]
     fn changing_tool_during_a_multi_frame_raw_move_without_a_ghost_still_finishes_it() {
-        let (mut app, ctx, steps, before) = multi_frame_raw_move_in_progress(true);
-        assert!(app.move_ghost.is_none(), "an Alt-drag copy shows no ghost");
-        let moved = [pieces_on(&app, 0), pieces_on(&app, 2)];
+        let mut m = raw_move_in_progress(true);
+        assert!(m.app.move_ghost.is_none(), "an Alt-drag copy shows no ghost");
 
-        app.tool = Tool::Pen;
-        run_frame(&ctx, &mut app, 1.0, Vec::new());
-        assert_eq!(app.drag, Drag::None, "the drag is finished");
-        assert!(!app.s.in_gesture(), "the move's step is closed");
-        assert_eq!(app.s.history_len(), steps + 1, "the move is one undo step");
-        assert_merged_on_both_keyframes(&mut app, moved);
+        finish_by_tool_change(&mut m);
+        assert_eq!(m.app.drag, Drag::None, "the drag is finished");
+        assert!(!m.app.s.in_gesture(), "the move's step is closed");
+        assert_eq!(m.app.s.history_len(), m.steps + 1, "the move is one undo step");
+        assert_merged_on_both_keyframes(&mut m.app, &m.unmerged);
+        assert_same_document_as_release(&m, true);
 
-        run_frame(&ctx, &mut app, 2.0, vec![button(pos2(360.0, 120.0), false)]);
-        assert_eq!(app.drag, Drag::None, "the release leaves no drag");
-        assert_eq!(app.s.history_len(), steps + 1, "the release adds no undo step");
+        finish_by_release(&mut m);
+        assert_eq!(m.app.drag, Drag::None, "the release leaves no drag");
+        assert_eq!(m.app.s.history_len(), m.steps + 1, "the release adds no undo step");
 
-        app.run("edit.undo", json!({}));
-        assert!(app.s.doc == before, "one undo restores the document from before the move");
+        m.app.run("edit.undo", json!({}));
+        assert!(m.app.s.doc == m.before, "one undo restores the document from before the move");
     }
 
     /// #592 / #586: dragging a Free Transform box by its body (`XfKind::Move`) keeps the box and
