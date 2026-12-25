@@ -137,6 +137,12 @@
   the first time a click with the Selection tool takes one piece of merged drawing that has
   others joined to it, the status bar says that a double-click selects them all. It is said
   once; a preference remembers it.
+* **Moving artwork leaves a faint ghost and hides the selection box** (#592, #586, backlog P-057):
+  dragging a selection with the Selection tool, Free Transform (by its body), Subselection or Edit
+  Multiple Frames now keeps a faint picture of the artwork at its press position underneath the
+  live artwork until you let go. The Selection tool also hides the selection box and raw
+  selection stipple while the button is held (symbol instances and groups show a small unfilled
+  circle at their transformation point instead); Free Transform keeps its box and handles.
 * **WebM video can be exported with a clear stage** (#753, reported by henok-ts):
   `file.export_video` takes `background: false` (default `true`), which renders without the
   stage colour and encodes VP9 `.webm` with an alpha channel (`yuva420p`, `alpha_mode=1`). MP4
