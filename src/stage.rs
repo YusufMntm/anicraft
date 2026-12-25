@@ -7109,6 +7109,47 @@ mod pointer_tests {
         assert_eq!(pivots_after, 0, "drag-only pivot circle hides on release");
     }
 
+    /// Changing tool during a multi-frame raw move finishes it as a release does: the moved raw
+    /// shapes merge where they land on each keyframe, the move is one undo step, and the drag and
+    /// its ghost clear. Before, the tool change dropped the drag without merging.
+    #[test]
+    fn changing_tool_during_a_multi_frame_raw_move_finishes_it_like_a_release() {
+        let (mut app, ctx, _at) = scene();
+        // A second raw rectangle to the right of the first, then a second keyframe holding both.
+        app.run("draw.rect", json!({"x": 330, "y": 100, "w": 60, "h": 40, "fill": "#00ff00", "stroke": "#000000", "stroke_width": 3}));
+        app.run("edit.deselect", json!({}));
+        app.run("timeline.goto", json!({"frame": 2}));
+        app.run("timeline.insert_keyframe", json!({}));
+        app.run("timeline.goto", json!({"frame": 0}));
+        crate::onion::toggle_edit_multiple(&mut app);
+        // The right-hand shape, on both keyframes.
+        let right: Vec<_> = crate::onion::items(&mut app).iter().filter(|(_, b)| b.min.x > 320.0).map(|(it, _)| *it).collect();
+        assert!(right.iter().any(|it| it.frame == 0) && right.iter().any(|it| it.frame == 2), "the right shape on both keyframes: {right:?}");
+
+        // A multi-frame move in progress: pressed on the right shape, dragged left onto the left one.
+        let steps = app.s.history_len();
+        let sp = pos2(360.0, 120.0);
+        app.s.begin_gesture("Move");
+        app.onion_ui.sel = right;
+        app.drag = Drag::MultiMove { last: sp };
+        app.move_ghost = capture_move_ghost(&app, true, false, false);
+        let mut last = sp;
+        crate::onion::drag_to(&mut app, &mut last, pos2(310.0, 120.0));
+        crate::onion::drag_to(&mut app, &mut last, pos2(260.0, 120.0));
+        assert!(app.move_ghost.is_some(), "the move's ghost is showing");
+        let pieces = |app: &App| -> usize { app.s.timeline().layers.iter().filter_map(|l| l.keyframe_starting_at(0).and_then(|i| l.keyframes.get(i))).map(|k| k.elements.len()).sum() };
+        let moved = pieces(&app);
+
+        // Switching tool mid-drag finishes the move.
+        app.tool = Tool::Pen;
+        run_frame(&ctx, &mut app, 1.0, Vec::new());
+        assert_eq!(app.drag, Drag::None, "the drag is finished");
+        assert!(app.move_ghost.is_none(), "the ghost is cleared");
+        assert!(!app.s.in_gesture(), "the move's step is closed");
+        assert_eq!(app.s.history_len(), steps + 1, "the move is one undo step");
+        assert!(pieces(&app) < moved, "the shapes merged where they landed: {moved} → {}", pieces(&app));
+    }
+
     /// #592 / #586: dragging a Free Transform box by its body (`XfKind::Move`) keeps the box and
     /// handles, as Animate does, and captures a move ghost; dragging a scale handle keeps the box
     /// and captures no ghost.
