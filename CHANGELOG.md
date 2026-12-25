@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## 0.4.0 (2026-12-19)
+
+* Brush strokes respond to shared tablet pressure on Windows, macOS, X11, Xwayland,
+  and native Wayland. On native Wayland, once a pen is first used over the editor, floating panels
+  and Test Movie stay inside the editor so the pen can still operate them; mouse-only sessions
+  keep their windows. Client-side title bars
+  still need a mouse.
+* **Tool flyouts** (#887, backlog P-024). Click a grouped button to use its displayed tool,
+  or hold and drag to choose another. The corner triangle, right-click, and keyboard also
+  open the choices. Each group remembers its last-used tool across restarts, including
+  tools chosen by shortcut. Snap to Objects and the fill and stroke swatches stay visible
+  while the tool list scrolls.
+
+* **Agents in the open window without the launcher.** Preferences › Agents › **Let AI agents
+  use this window** (off until you turn it on) lets agents edit the AniCraft window you have open through
+  plain `anicraft-cli mcp`, as the launcher's switch does with the suite's `AI-MCP` flag: the
+  same loopback link, token and agent folders. With the flag the launcher's switch still decides.
+  `--control` with `mcp --bridge` still works for now (deprecated). docs/mcp.md now starts with
+  how to set up the CLI, for the open window and headless.
+* **A failed or cancelled video export now leaves an existing file in place.** `file.export_video`
+  writes to a sibling temporary file and moves it into place only after ffmpeg succeeds, removing
+  the temporary file on failure or cancel.
 * **Array panel** (Window › Array): preview and commit Linear, Grid, and Radial
   layouts, including Circle and Spiral. Property stops and easing vary transforms,
   colour effects, and filters across instances. Spatial output can give each
@@ -115,6 +137,12 @@
   the first time a click with the Selection tool takes one piece of merged drawing that has
   others joined to it, the status bar says that a double-click selects them all. It is said
   once; a preference remembers it.
+* **Moving artwork leaves a faint ghost and hides the selection box** (#592, #586, backlog P-057):
+  dragging a selection with the Selection tool, Free Transform (by its body), Subselection or Edit
+  Multiple Frames now keeps a faint picture of the artwork at its press position underneath the
+  live artwork until you let go. The Selection tool also hides the selection box and raw
+  selection stipple while the button is held (symbol instances and groups show a small unfilled
+  circle at their transformation point instead); Free Transform keeps its box and handles.
 * **View Only the Active Layer stays on the layer you turned it on for** (#685): picking or
   dragging other layers no longer changes which rows show. Clicking the button with another
   layer or folder active moves the view there; clicking it with the shown layer active shows
