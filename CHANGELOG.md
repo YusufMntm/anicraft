@@ -7,6 +7,8 @@
   running along its outer outline and holes in place (and adds raw line work for any missing
   part of the outline) instead of stroking the fill element underneath the existing lines.
 
+* **Document Settings from the stage menu** (#1023, reported by viktorbob). Right-click an empty
+  spot of the stage and choose **Document Settings** (also Modify › Document Settings, Ctrl+J).
 * **Create Classic Tween, Create Shape Tween and Remove Tween act on every selected layer** (#985).
   Selecting frames across layers and choosing **Insert › Create Classic Tween**,
   **Insert › Create Shape Tween** or **Insert › Remove Tween** (or from the timeline's menus)
