@@ -23,12 +23,13 @@ pub struct SequenceImport {
     tab: u64,
 }
 
-/// Finds the run `params` names and starts reading its pictures.
+/// Starts finding the run `params` names and reading its pictures, both on another thread: a slow
+/// folder holds up neither the editor nor Cancel.
 pub(crate) fn start(app: &mut App, params: Value) {
     if app.sequence_import.is_some() {
         return;
     }
-    let req = match cmds_sequence::request(&app.s, &params) {
+    let req = match cmds_sequence::ask(&app.s, &params) {
         Ok(r) => r,
         Err(e) => {
             let why = crate::i18n::t_dyn(&e.to_string()).into_owned();
@@ -42,7 +43,7 @@ pub(crate) fn start(app: &mut App, params: Value) {
     let (tx, rx) = channel();
     let job = control.clone();
     let started = std::thread::Builder::new().name("anicraft-sequence-import".into()).spawn(move || {
-        let _ = tx.send(cmds_sequence::prepare(&req, Some(&job)));
+        let _ = tx.send(cmds_sequence::find(req, Some(&job)).and_then(|req| cmds_sequence::prepare(&req, Some(&job))));
     });
     if started.is_err() {
         app.status_err(tr!("The pictures could not be imported: this computer would not start another thread."));

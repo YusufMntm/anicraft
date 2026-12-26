@@ -313,9 +313,30 @@ fn a_folder_too_full_to_list_is_refused_pointing_to_paths() {
     png(&d, "f1.png", 1);
     png(&d, "f2.png", 2);
     let picked = png(&d, "f3.png", 3);
-    assert_eq!(cmds_sequence::run_of(Path::new(&picked), 3).unwrap().0.len(), 3);
-    let e = cmds_sequence::run_of(Path::new(&picked), 2).unwrap_err().to_string();
+    assert_eq!(cmds_sequence::run_of(Path::new(&picked), 3, None).unwrap().0.len(), 3);
+    let e = cmds_sequence::run_of(Path::new(&picked), 2, None).unwrap_err().to_string();
     assert!(e.contains("'paths'"), "{e}");
+}
+
+#[test]
+fn the_folder_is_looked_at_only_by_the_half_that_runs_on_another_thread() {
+    let d = dir("halves");
+    let picked = png(&d, "h1.png", 1);
+    let s = Session::default();
+    // Not there yet: the quick half doesn't ask the disk.
+    let late = cmds_sequence::ask(&s, &json!({"path": d.0.join("nowhere").join("h1.png")})).unwrap();
+    assert!(cmds_sequence::find(late, None).unwrap_err().to_string().contains("not a file"));
+    let asked = cmds_sequence::ask(&s, &json!({"path": picked})).unwrap();
+    assert!(asked.files.is_empty());
+    assert_eq!(asked.name, "h");
+    png(&d, "h3.png", 3);
+    // Cancel stops the search too.
+    let job = publish::Control::default();
+    job.cancel();
+    assert!(matches!(cmds_sequence::find(asked.clone(), Some(&job)), Err(EngineError::Cancelled)));
+    let found = cmds_sequence::find(asked, None).unwrap();
+    assert_eq!((found.files.len(), found.missing), (2, 1));
+    assert_eq!(found, cmds_sequence::request(&s, &json!({"path": picked})).unwrap());
 }
 
 #[test]

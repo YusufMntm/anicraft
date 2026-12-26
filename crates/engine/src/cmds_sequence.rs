@@ -32,12 +32,14 @@ pub fn specs() -> Vec<CommandSpec> {
     }]
 }
 
-/// One import, as asked for, with the run already found. Equal requests give equal results,
+/// One import, as asked for. Equal requests give equal results,
 /// which is how the editor hands the command a result it prepared on another thread.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Request {
-    /// The pictures, in order.
+    /// The pictures, in order; none while `picked` waits for [`find`].
     pub files: Vec<PathBuf>,
+    /// The picture whose run is still to be found in its folder.
+    picked: Option<PathBuf>,
     /// The layer's and the Library folder's name.
     pub name: String,
     pub step: u32,
@@ -106,7 +108,7 @@ fn not_a_picture(path: &Path) -> EngineError {
 }
 
 /// The run `picked` belongs to, in order, and how many of its numbers have no file.
-pub(crate) fn run_of(picked: &Path, limit: usize) -> Result<(Vec<PathBuf>, u64)> {
+pub(crate) fn run_of(picked: &Path, limit: usize, job: Option<&Control>) -> Result<(Vec<PathBuf>, u64)> {
     if !is_image(picked) {
         return Err(not_a_picture(picked));
     }
@@ -125,13 +127,16 @@ pub(crate) fn run_of(picked: &Path, limit: usize) -> Result<(Vec<PathBuf>, u64)>
     if listed.len() > limit {
         return Err(EngineError::Param(format!("{} holds more than {limit} files, too many to be sure of finding the whole sequence: give the pictures as 'paths'", folder.display())));
     }
-    let mut files: Vec<PathBuf> = listed
-        .into_iter()
-        .filter(|f| {
-            let n = numbered(f);
-            n.number.is_some() && n.prefix == want.prefix && extension(f) == ext && crate::vfs::is_file(f)
-        })
-        .collect();
+    let mut files: Vec<PathBuf> = Vec::new();
+    for f in listed {
+        if job.is_some_and(Control::cancelled) {
+            return Err(EngineError::Cancelled);
+        }
+        let n = numbered(&f);
+        if n.number.is_some() && n.prefix == want.prefix && extension(&f) == ext && crate::vfs::is_file(&f) {
+            files.push(f);
+        }
+    }
     files.sort_by_cached_key(|f| order(f));
     if files.len() < 2 {
         return Err(EngineError::Param(format!(
@@ -162,6 +167,20 @@ fn layer_room(s: &Session) -> Result<()> {
 
 /// The import the params ask for, checked: the run is found, no picture is read.
 pub fn request(s: &Session, p: &Value) -> Result<Request> {
+    find(ask(s, p)?, s.job.as_deref())
+}
+
+/// The slow half of [`request`]: lists the folder of the picked picture and finds its run there.
+/// The document is not involved, so the editor does it on the thread that reads the pictures.
+pub fn find(mut req: Request, job: Option<&Control>) -> Result<Request> {
+    if let Some(picked) = req.picked.take() {
+        (req.files, req.missing) = run_of(&picked, MAX_LISTED, job)?;
+    }
+    Ok(req)
+}
+
+/// The quick half of [`request`]: the params and the timeline are checked, no file is looked at.
+pub fn ask(s: &Session, p: &Value) -> Result<Request> {
     // The editor reads the pictures before the command runs: refused here, before that.
     if let Some(spec) = crate::find_command(ID) {
         s.group_allows(&spec)?;
@@ -170,8 +189,8 @@ pub fn request(s: &Session, p: &Value) -> Result<Request> {
     if !(1..=MAX_STEP).contains(&step) {
         return Err(EngineError::Param(format!("param 'step' must be between 1 and {MAX_STEP}")));
     }
-    let (files, missing) = match (opt_str(p, "path")?, p.get("paths").filter(|v| !v.is_null())) {
-        (Some(path), None) => run_of(Path::new(path), MAX_LISTED)?,
+    let (files, picked) = match (opt_str(p, "path")?, p.get("paths").filter(|v| !v.is_null())) {
+        (Some(path), None) => (Vec::new(), Some(PathBuf::from(path))),
         (None, Some(list)) => {
             let bad = || EngineError::Param("param 'paths' must be a list of picture files".into());
             let list = list.as_array().filter(|a| !a.is_empty()).ok_or_else(bad)?;
@@ -180,7 +199,7 @@ pub fn request(s: &Session, p: &Value) -> Result<Request> {
                 return Err(not_a_picture(f));
             }
             files.sort_by_cached_key(|f| order(f));
-            (files, 0)
+            (files, None)
         }
         _ => return Err(EngineError::Param("give 'path' (one picture of a sequence) or 'paths' (the pictures), one of the two".into())),
     };
@@ -190,10 +209,11 @@ pub fn request(s: &Session, p: &Value) -> Result<Request> {
         return Err(EngineError::State("the playhead is at the end of the timeline: there is no room for a sequence".into()));
     }
     layer_room(s)?;
-    let first = files.first().map(PathBuf::as_path).unwrap_or(Path::new(""));
+    // Every picture of a run has the name of the one picked, up to the number.
+    let first = picked.as_deref().or(files.first().map(PathBuf::as_path)).unwrap_or(Path::new(""));
     let name: String = numbered(first).prefix.trim_end_matches([' ', '_', '-', '.', '(']).trim().chars().take(96).collect();
     let name = if name.is_empty() { "Sequence".into() } else { name };
-    Ok(Request { files, name, step, max_frames: room.min(MAX_EMBED_FRAMES), missing, budget: EMBED_BUDGET, asked: p.clone(), frame: s.frame, origin: s.origin, scene: scene_layers(s), opened: opened(s) })
+    Ok(Request { files, picked, name, step, max_frames: room.min(MAX_EMBED_FRAMES), missing: 0, budget: EMBED_BUDGET, asked: p.clone(), frame: s.frame, origin: s.origin, scene: scene_layers(s), opened: opened(s) })
 }
 
 /// One picture, checked from its header before it is decoded. `None`: it does not fit in what
