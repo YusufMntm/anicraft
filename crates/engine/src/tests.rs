@@ -2009,7 +2009,10 @@ fn ink_bottle_refuses_an_outline_it_cannot_finish_before_changing_anything() {
 
 /// What an Ink Bottle refusal must leave as it was: the stacking, the strokes, the selection and
 /// the undo history.
-fn ink_state(s: &Session) -> (Vec<u64>, Vec<(u64, Option<anicraft_doc::Paint>, Option<anicraft_doc::Stroke>)>, crate::selection::Selection, usize) {
+type ShapeRow = (u64, Option<anicraft_doc::Paint>, Option<anicraft_doc::Stroke>);
+type InkState = (Vec<u64>, Vec<ShapeRow>, crate::selection::Selection, usize);
+
+fn ink_state(s: &Session) -> InkState {
     (order(s), shapes_on_layer(s), s.selection.clone(), s.history_len())
 }
 

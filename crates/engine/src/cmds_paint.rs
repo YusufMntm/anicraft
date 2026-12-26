@@ -721,8 +721,7 @@ fn touching_in(els: &[Arc<Element>], area: Rect, work: &mut Work) -> Result<Vec<
             set.push(i);
         }
     }
-    loop {
-        let (Some(&lo), Some(&hi)) = (set.first(), set.last()) else { break };
+    while let (Some(&lo), Some(&hi)) = (set.first(), set.last()) {
         let reaches: Vec<Rect> = set.iter().filter_map(|&i| reach_of(i)).collect();
         let mut grow: Vec<usize> = Vec::new();
         for k in lo + 1..hi {
