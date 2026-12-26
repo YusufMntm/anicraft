@@ -22,7 +22,8 @@ use crate::cmds_raw::{area_points_param, clean_loop, loop_is_degenerate};
 use crate::merge::{self, Part, mergeable, reach};
 use crate::params::*;
 use crate::{CommandSpec, EngineError, Result, Session};
-use anicraft_doc::{BitmapId, ColorEffect, DisplayItem, Element, ElementId, ElementKind, GradientStop, MAX_FOCAL, MAX_GRADIENT_STOPS, Paint, Rgba, Shape, Spread, Stroke};
+use anicraft_doc::stroke_style::MAX_DASH_LENGTH;
+use anicraft_doc::{BitmapId, ColorEffect, DisplayItem, Dash, Element, ElementId, ElementKind, GradientStop, MAX_FOCAL, MAX_GRADIENT_STOPS, Paint, Rgba, Shape, Spread, Stroke};
 use anicraft_geom::raw::{self as rawgeom, Cubic, Seg};
 use anicraft_geom::trace::contours;
 use anicraft_geom::walk::cubic_point;
@@ -647,9 +648,44 @@ fn push_stretch(runs: &mut Vec<Stretch>, seg: &Seg) {
     }
 }
 
-/// Whether one end of `st` lies on one of the `selected` lines, so that it joins them.
-fn joins_selected(st: &Stretch, selected: &[&Element]) -> bool {
-    [st.from, st.to].into_iter().any(|p| selected.iter().any(|e| mergeable(e).is_some_and(|sh| sh.path.distance_to_edge(p, &e.transform) <= INK_TOL)))
+/// Deterministic work the Ink Bottle's preflight may spend before it changes anything: one unit
+/// per reach comparison and per path command scanned. Past the limit it refuses (#1042).
+struct Work {
+    left: usize,
+}
+
+impl Work {
+    fn new(limit: usize) -> Work {
+        Work { left: limit }
+    }
+
+    fn spend(&mut self, units: usize) -> Result<()> {
+        match self.left.checked_sub(units) {
+            Some(left) => {
+                self.left = left;
+                Ok(())
+            }
+            None => {
+                self.left = 0;
+                Err(EngineError::State("that drawing is too busy around this outline to ink at once; ink a part of it".into()))
+            }
+        }
+    }
+}
+
+/// Whether one end of `st` lies on one of the `selected` lines, so that it joins them. Each
+/// selected path scanned is charged to `work`.
+fn joins_selected(st: &Stretch, selected: &[&Element], work: &mut Work) -> Result<bool> {
+    for p in [st.from, st.to] {
+        for e in selected {
+            let Some(sh) = mergeable(e) else { continue };
+            work.spend(sh.path.cmds.len().max(1))?;
+            if sh.path.distance_to_edge(p, &e.transform) <= INK_TOL {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// A new raw line of `path` (stage space), stroked with `stroke`, its origin at its centre.
@@ -676,46 +712,94 @@ fn outline_element(path: &Path, stroke: &Stroke) -> Element {
 /// the raw shapes between them: a raw shape in that range whose reach meets one already in the
 /// set joins it, until no more do. Merging raw shapes with each other keeps their order; what
 /// [`reorders`] must refuse is a drawing object or unknown element between them.
-fn touching_in(els: &[Arc<Element>], area: Rect) -> Vec<usize> {
+fn touching_in(els: &[Arc<Element>], area: Rect, work: &mut Work) -> Result<Vec<usize>> {
     let reach_of = |i: usize| els.get(i).and_then(|e| mergeable(e).map(|sh| reach(sh, &e.transform)));
-    let mut set: Vec<usize> = (0..els.len()).filter(|&i| reach_of(i).is_some_and(|r| !r.intersect(&area).is_empty())).collect();
+    let mut set: Vec<usize> = Vec::new();
+    for i in 0..els.len() {
+        work.spend(1)?;
+        if reach_of(i).is_some_and(|r| !r.intersect(&area).is_empty()) {
+            set.push(i);
+        }
+    }
     loop {
         let (Some(&lo), Some(&hi)) = (set.first(), set.last()) else { break };
         let reaches: Vec<Rect> = set.iter().filter_map(|&i| reach_of(i)).collect();
-        let grow: Vec<usize> = (lo + 1..hi)
-            .filter(|k| !set.contains(k))
-            .filter(|&k| reach_of(k).is_some_and(|rk| reaches.iter().any(|r| !r.intersect(&rk).is_empty())))
-            .collect();
+        let mut grow: Vec<usize> = Vec::new();
+        for k in lo + 1..hi {
+            work.spend(1 + set.len())?;
+            if set.contains(&k) {
+                continue;
+            }
+            let Some(rk) = reach_of(k) else { continue };
+            for r in &reaches {
+                work.spend(1)?;
+                if !r.intersect(&rk).is_empty() {
+                    grow.push(k);
+                    break;
+                }
+            }
+        }
         if grow.is_empty() {
             break;
         }
         set.extend(grow);
         set.sort_unstable();
     }
-    set
+    Ok(set)
 }
 
 /// Whether merging the `touching` shapes (indices into `els`, closed by [`touching_in`]) would
 /// move one of them below an element between them that is not merged into it: a drawing object
 /// or an unknown element. Raw shapes between them are already in `touching`, so they never count.
-fn reorders(els: &[Arc<Element>], touching: &[usize]) -> bool {
-    let (Some(&lo), Some(&hi)) = (touching.first(), touching.last()) else { return false };
-    (lo + 1..hi).any(|k| !touching.contains(&k) && els.get(k).is_none_or(|e| mergeable(e).is_none()))
+fn reorders(els: &[Arc<Element>], touching: &[usize], work: &mut Work) -> Result<bool> {
+    let (Some(&lo), Some(&hi)) = (touching.first(), touching.last()) else { return Ok(false) };
+    for k in lo + 1..hi {
+        work.spend(1 + touching.len())?;
+        if !touching.contains(&k) && els.get(k).is_none_or(|e| mergeable(e).is_none()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `e` would draw `stroke` with a dash longer than the document stores. A restyled line
+/// is stored at `stroke` divided by its scale, and stored dashes stop at [`MAX_DASH_LENGTH`].
+fn dash_clamps(stroke: &Stroke, m: &Affine) -> bool {
+    let k = m.mean_scale();
+    if !(k.is_finite() && k > 0.0) {
+        return false;
+    }
+    let longest = MAX_DASH_LENGTH * k;
+    match stroke.style.dash.as_ref() {
+        Some(Dash::Dashed { lengths, .. }) => lengths.iter().any(|&x| x > longest),
+        Some(Dash::Dotted { spacing }) => *spacing > longest,
+        None => false,
+    }
+}
+
+/// Refuses to restyle `e` with `stroke` when [`dash_clamps`] would shorten its dashes.
+fn ensure_dash_fits(e: &Element, stroke: &Stroke) -> Result<()> {
+    if dash_clamps(stroke, &e.transform) {
+        return Err(EngineError::State("that dash is too long for a shape this small here; use a shorter dash or a larger shape".into()));
+    }
+    Ok(())
 }
 
 /// Restyles the raw lines running along raw fill `id`'s outline (outer and holes), and adds any
 /// uncovered stretch of the outline as raw line work merged into the drawing (#1041).
 fn ink_raw_fill(s: &mut Session, id: ElementId, stroke: Stroke) -> Result<Value> {
-    ink_raw_fill_within(s, id, stroke, INK_PAIR_BUDGET)
+    ink_raw_fill_within(s, id, stroke, INK_PAIR_BUDGET, INK_PAIR_BUDGET)
 }
 
-/// [`ink_raw_fill`] with at most `budget` segment-pair tests finding the outline's gaps. Past
-/// that it refuses, before anything changes.
-pub(crate) fn ink_raw_fill_within(s: &mut Session, id: ElementId, stroke: Stroke, budget: usize) -> Result<Value> {
+/// [`ink_raw_fill`] with at most `budget` segment-pair tests finding the outline's gaps, and at
+/// most `preflight` units of work checking the merge before anything changes. Past either it
+/// refuses, before anything changes.
+pub(crate) fn ink_raw_fill_within(s: &mut Session, id: ElementId, stroke: Stroke, budget: usize, preflight: usize) -> Result<Value> {
     let existing = s.editable_keyframe()?.elements.clone();
     let Some(fill_el) = existing.iter().find(|e| e.id == id) else {
         return Err(EngineError::State("that shape is not on the active layer at this frame".into()));
     };
+    ensure_dash_fits(fill_el, &stroke)?;
     let Some(fill_sh) = mergeable(fill_el) else {
         element_shape_mut(s, id)?.stroke = Some(local_stroke(&stroke, &fill_el.transform));
         return Ok(json!({"element": id.0}));
@@ -761,6 +845,11 @@ pub(crate) fn ink_raw_fill_within(s: &mut Session, id: ElementId, stroke: Stroke
             outline_lines.push(e.id);
         }
     }
+    for eid in &outline_lines {
+        if let Some(e) = existing.iter().find(|e| e.id == *eid) {
+            ensure_dash_fits(e, &stroke)?;
+        }
+    }
     let mut runs: Vec<Stretch> = Vec::new();
     for (fseg, mut spans) in fill_segs.iter().zip(covered) {
         if spans.is_empty() {
@@ -793,14 +882,16 @@ pub(crate) fn ink_raw_fill_within(s: &mut Session, id: ElementId, stroke: Stroke
         }
     }
     let here = s.layer;
+    // The preflight's work: the selection, the reach closure and the stacking check, metered by
+    // `preflight` so a busy drawing refuses here rather than in the merge.
+    let mut work = Work::new(preflight);
+    work.spend(after.len())?;
     let selected: Vec<&Element> = after.iter().filter(|e| s.selection.contains(here, e.id) && mergeable(e).is_some_and(|sh| sh.fill.is_none())).map(|e| e.as_ref()).collect();
-    let mut stretches: Vec<(Stretch, bool)> = runs
-        .into_iter()
-        .map(|st| {
-            let joined = joins_selected(&st, &selected);
-            (st, joined)
-        })
-        .collect();
+    let mut stretches: Vec<(Stretch, bool)> = Vec::with_capacity(runs.len());
+    for st in runs {
+        let joined = joins_selected(&st, &selected, &mut work)?;
+        stretches.push((st, joined));
+    }
     // A merged run takes the highest of its parts' selection, so the joining stretches go last.
     stretches.sort_by_key(|(_, joined)| *joined);
     let mut outline: Vec<(Element, bool)> = stretches.iter().map(|(st, joined)| (outline_element(&st.path, &stroke), *joined)).collect();
@@ -808,8 +899,8 @@ pub(crate) fn ink_raw_fill_within(s: &mut Session, id: ElementId, stroke: Stroke
         ElementKind::Shape(sh) => r.union(&reach(sh, &e.transform)),
         _ => r,
     });
-    let touching = touching_in(&after, area);
-    if reorders(&after, &touching) {
+    let touching = touching_in(&after, area, &mut work)?;
+    if reorders(&after, &touching, &mut work)? {
         return Err(EngineError::State("that outline runs under a drawing object here; ink it after moving the object, so the drawing keeps its stacking".into()));
     }
     commit_outline(s, id, &outline_lines, &stroke)?;

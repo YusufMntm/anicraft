@@ -2000,11 +2000,59 @@ fn ink_bottle_refuses_an_outline_it_cannot_finish_before_changing_anything() {
     let before = shapes_on_layer(&s);
     let stroke = anicraft_doc::Stroke::new(anicraft_doc::Rgba::hex(0x123456), 4.0);
     // Four sides make sixteen segment pairs; a budget of three cannot finish, so nothing moves.
-    assert!(crate::cmds_paint::ink_raw_fill_within(&mut s, fill, stroke.clone(), 3).is_err());
+    assert!(crate::cmds_paint::ink_raw_fill_within(&mut s, fill, stroke.clone(), 3, usize::MAX).is_err());
     assert_eq!(shapes_on_layer(&s), before, "refused before any change");
     // The same outline with room to finish is restyled.
-    assert!(crate::cmds_paint::ink_raw_fill_within(&mut s, fill, stroke, 16).is_ok());
+    assert!(crate::cmds_paint::ink_raw_fill_within(&mut s, fill, stroke, 16, usize::MAX).is_ok());
     assert!(shapes_on_layer(&s).iter().filter(|(_, f, _)| f.is_none()).all(|(_, _, st)| st.as_ref().is_some_and(|st| st.color == anicraft_doc::Rgba::hex(0x123456))));
+}
+
+/// What an Ink Bottle refusal must leave as it was: the stacking, the strokes, the selection and
+/// the undo history.
+fn ink_state(s: &Session) -> (Vec<u64>, Vec<(u64, Option<anicraft_doc::Paint>, Option<anicraft_doc::Stroke>)>, crate::selection::Selection, usize) {
+    (order(s), shapes_on_layer(s), s.selection.clone(), s.history_len())
+}
+
+#[test]
+fn ink_bottle_refuses_a_busy_merge_before_changing_anything() {
+    // Discovery gets an unlimited budget, so only the preflight's work can refuse here.
+    for selected in [true, false] {
+        let mut s = Session::new(anicraft_doc::Document::default());
+        let fill = push_shape(&mut s, rect_path(0.0, 0.0, 100.0, 80.0), red(), None, anicraft_geom::Affine::IDENTITY, true);
+        let line = push_shape(&mut s, line_path((0.0, 0.0), (50.0, 0.0)), None, black(2.0), anicraft_geom::Affine::IDENTITY, true);
+        if selected {
+            let layer = s.layer;
+            s.selection.extend_on(layer, [line]);
+        }
+        let before = ink_state(&s);
+        let stroke = anicraft_doc::Stroke::new(anicraft_doc::Rgba::hex(0x123456), 4.0);
+        // A preflight limit of zero refuses at its first charge: the selected path scan when a
+        // line is selected, else the reach closure. The message says which check ran out.
+        let err = crate::cmds_paint::ink_raw_fill_within(&mut s, fill, stroke.clone(), usize::MAX, 0).expect_err("the preflight refuses");
+        assert!(err.to_string().contains("too busy"), "refused by the preflight: {err}");
+        assert_eq!(ink_state(&s), before, "order, strokes, selection and history unchanged (selected: {selected})");
+        assert!(crate::cmds_paint::ink_raw_fill_within(&mut s, fill, stroke, usize::MAX, usize::MAX).is_ok(), "the same ink goes through with room");
+    }
+}
+
+#[test]
+fn ink_bottle_refuses_a_dash_the_scaled_line_would_clamp_before_changing_anything() {
+    let mut s = Session::new(anicraft_doc::Document::default());
+    let fill = push_shape(&mut s, rect_path(0.0, 0.0, 100.0, 80.0), red(), None, anicraft_geom::Affine::IDENTITY, true);
+    // The top side at half scale: a dash of 9000 stage units is stored as 18000 there, past the
+    // longest stored dash, so the line would draw shorter dashes than asked.
+    push_shape(&mut s, line_path((0.0, 0.0), (100.0, 0.0)), None, black(2.0), anicraft_geom::Affine::scale(0.5, 0.5), true);
+    let before = ink_state(&s);
+    let dashed = |on: f32| {
+        let mut st = anicraft_doc::Stroke::new(anicraft_doc::Rgba::hex(0x123456), 4.0);
+        st.style.dash = anicraft_doc::Dash::dashed(on, on);
+        st
+    };
+    let err = crate::cmds_paint::ink_raw_fill_within(&mut s, fill, dashed(9000.0), usize::MAX, usize::MAX).expect_err("the dash would clamp");
+    assert!(err.to_string().contains("too long"), "{err}");
+    assert_eq!(ink_state(&s), before, "refused before any change");
+    // A dash that fits the stored range at that scale is restyled.
+    assert!(crate::cmds_paint::ink_raw_fill_within(&mut s, fill, dashed(4000.0), usize::MAX, usize::MAX).is_ok());
 }
 
 #[test]
