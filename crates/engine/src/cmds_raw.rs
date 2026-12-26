@@ -483,6 +483,9 @@ fn move_point(s: &mut Session, p: &Value) -> Result<Value> {
             let points = shared_points(s, &positions, &anchors)?;
             // A path cut at a junction has new command numbers: the display list is looked at again.
             s.dl_cache.replace(None);
+            // The search left the layer's artwork placed on stage; back into the layer's space,
+            // or a layer that follows a parent would be placed twice below.
+            s.settle_rig();
             points
         }
     };

@@ -192,6 +192,31 @@ fn artwork_on_a_layer_with_a_parent_snaps_by_where_it_shows() {
 }
 
 #[test]
+fn a_point_on_a_layer_with_a_parent_goes_where_it_is_dragged() {
+    let (mut s, art, _) = art();
+    let parent = new_layer(&mut s);
+    run(&mut s, "draw.rect", json!({"x": 300, "y": 300, "w": 10, "h": 10, "fill": "#00ff00", "stroke": null}));
+    let lead = s.selection.id_list()[0];
+    run(&mut s, "layer.set_parent", json!({"layer": art.0, "parent": parent}));
+    run(&mut s, "element.select", json!({"ids": [lead]}));
+    run(&mut s, "element.translate", json!({"dx": 30, "dy": 0}));
+    run(&mut s, "layer.select", json!({"layer": art.0}));
+    run(&mut s, "edit.deselect", json!({}));
+    // The line's end is stored at x = 50 and shows at x = 80.
+    run(&mut s, "raw.move_point", json!({"x": 80, "y": 200, "to_x": 94, "to_y": 200, "slop": 0.5}));
+    let ends: Vec<f32> = s
+        .visible_elements()
+        .iter()
+        .filter_map(|e| match &e.kind {
+            ElementKind::Shape(sh) => Some(sh.path.bounds().max.x + e.transform.translation().x),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends.len(), 1);
+    assert!((ends[0] - 94.0).abs() < 1e-2, "{ends:?}");
+}
+
+#[test]
 fn choosing_the_scope_is_not_an_edit_and_refuses_what_it_does_not_know() {
     let mut s = Session::default();
     assert_eq!(run(&mut s, "view.aids", json!({}))["snap_scope"], "visible");
