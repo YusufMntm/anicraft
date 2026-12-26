@@ -1957,6 +1957,126 @@ fn ink_bottle_on_raw_fill_with_hole_restyles_the_hole_lines() {
     assert!(lines.iter().all(|(_, _, st)| st.as_ref().is_some_and(|st| st.color == anicraft_doc::Rgba::hex(0x6600cc) && st.width == 6.0)), "outer and hole lines all changed");
 }
 
+/// A closed raw outline (or fill) of the rectangle `x0..x1` by `y0..y1`, in its own space.
+fn rect_path(x0: f32, y0: f32, x1: f32, y1: f32) -> anicraft_geom::Path {
+    let mut p = anicraft_geom::Path::new();
+    p.move_to(anicraft_geom::Vec2::new(x0, y0)).line_to(anicraft_geom::Vec2::new(x1, y0)).line_to(anicraft_geom::Vec2::new(x1, y1)).line_to(anicraft_geom::Vec2::new(x0, y1)).close();
+    p
+}
+
+/// A straight raw line from `a` to `b`.
+fn line_path(a: (f32, f32), b: (f32, f32)) -> anicraft_geom::Path {
+    let mut p = anicraft_geom::Path::new();
+    p.move_to(anicraft_geom::Vec2::new(a.0, a.1)).line_to(anicraft_geom::Vec2::new(b.0, b.1));
+    p
+}
+
+/// Puts a shape on the active keyframe as it is, without merging it with anything.
+fn push_shape(s: &mut Session, path: anicraft_geom::Path, fill: Option<anicraft_doc::Paint>, stroke: Option<anicraft_doc::Stroke>, transform: anicraft_geom::Affine, merge: bool) -> anicraft_doc::ElementId {
+    let id = anicraft_doc::ElementId(s.doc.alloc_id());
+    let shape = anicraft_doc::Shape { path: std::sync::Arc::new(path), fill, stroke, fill_rule: Default::default(), merge, warp: None, primitive: None };
+    let el = anicraft_doc::Element { id, name: String::new(), transform, color: anicraft_doc::ColorEffect::default(), kind: ElementKind::Shape(shape) };
+    s.editable_keyframe().unwrap().elements.push(std::sync::Arc::new(el));
+    id
+}
+
+fn red() -> Option<anicraft_doc::Paint> {
+    Some(anicraft_doc::Paint::Solid(anicraft_doc::Rgba::hex(0xff0000)))
+}
+
+fn black(width: f32) -> Option<anicraft_doc::Stroke> {
+    Some(anicraft_doc::Stroke::new(anicraft_doc::Rgba::hex(0), width))
+}
+
+fn order(s: &Session) -> Vec<u64> {
+    s.visible_elements().iter().map(|e| e.id.0).collect()
+}
+
+#[test]
+fn ink_bottle_refuses_an_outline_it_cannot_finish_before_changing_anything() {
+    let mut s = Session::new(anicraft_doc::Document::default());
+    run(&mut s, "draw.rect", json!({"x": 0, "y": 0, "w": 100, "h": 80, "fill": "#ff0000", "stroke": "#000000", "stroke_width": 2, "object": false}));
+    let fill = s.visible_elements().iter().find(|e| matches!(&e.kind, ElementKind::Shape(sh) if sh.fill.is_some())).map(|e| e.id).expect("a fill");
+    let before = shapes_on_layer(&s);
+    let stroke = anicraft_doc::Stroke::new(anicraft_doc::Rgba::hex(0x123456), 4.0);
+    // Four sides make sixteen segment pairs; a budget of three cannot finish, so nothing moves.
+    assert!(crate::cmds_paint::ink_raw_fill_within(&mut s, fill, stroke.clone(), 3).is_err());
+    assert_eq!(shapes_on_layer(&s), before, "refused before any change");
+    // The same outline with room to finish is restyled.
+    assert!(crate::cmds_paint::ink_raw_fill_within(&mut s, fill, stroke, 16).is_ok());
+    assert!(shapes_on_layer(&s).iter().filter(|(_, f, _)| f.is_none()).all(|(_, _, st)| st.as_ref().is_some_and(|st| st.color == anicraft_doc::Rgba::hex(0x123456))));
+}
+
+#[test]
+fn ink_bottle_will_not_lift_an_outline_over_a_drawing_object() {
+    let mut s = Session::new(anicraft_doc::Document::default());
+    // Bottom to top: the fill, a drawing object far off, then a line touching the fill's top side.
+    let fill = push_shape(&mut s, rect_path(0.0, 0.0, 100.0, 80.0), red(), None, anicraft_geom::Affine::IDENTITY, true);
+    push_shape(&mut s, rect_path(300.0, 0.0, 340.0, 40.0), red(), None, anicraft_geom::Affine::IDENTITY, false);
+    push_shape(&mut s, line_path((0.0, 0.0), (50.0, 0.0)), None, black(2.0), anicraft_geom::Affine::IDENTITY, true);
+    let (order_before, shapes_before) = (order(&s), shapes_on_layer(&s));
+    assert_eq!(order_before[0], fill.0);
+    // Merging would drop the line below the object; the Ink Bottle refuses and changes nothing.
+    assert!(s.execute("paint.ink", &json!({"x": 50, "y": 40, "color": "#123456", "width": 4})).is_err());
+    assert_eq!(order(&s), order_before, "stacking kept");
+    assert_eq!(shapes_on_layer(&s), shapes_before, "no stroke changed");
+}
+
+#[test]
+fn ink_bottle_on_an_outline_below_an_object_keeps_the_object_on_top_and_undoes_in_one_step() {
+    let mut s = Session::new(anicraft_doc::Document::default());
+    push_shape(&mut s, rect_path(0.0, 0.0, 100.0, 80.0), red(), None, anicraft_geom::Affine::IDENTITY, true);
+    push_shape(&mut s, line_path((0.0, 0.0), (50.0, 0.0)), None, black(2.0), anicraft_geom::Affine::IDENTITY, true);
+    let object = push_shape(&mut s, rect_path(300.0, 0.0, 340.0, 40.0), red(), None, anicraft_geom::Affine::IDENTITY, false);
+    let (order_before, shapes_before) = (order(&s), shapes_on_layer(&s));
+    run(&mut s, "paint.ink", json!({"x": 50, "y": 40, "color": "#123456", "width": 4}));
+    assert_eq!(order(&s).last(), Some(&object.0), "the object stays on top");
+    assert!(shapes_on_layer(&s).iter().filter(|(_, f, _)| f.is_none()).all(|(_, _, st)| st.as_ref().is_some_and(|st| st.color == anicraft_doc::Rgba::hex(0x123456))));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(order(&s), order_before, "one undo step restores the stacking");
+    assert_eq!(shapes_on_layer(&s), shapes_before);
+}
+
+#[test]
+fn ink_bottle_keeps_the_selection_of_a_line_it_joins() {
+    let mut s = Session::new(anicraft_doc::Document::default());
+    push_shape(&mut s, rect_path(0.0, 0.0, 100.0, 80.0), red(), None, anicraft_geom::Affine::IDENTITY, true);
+    let line = push_shape(&mut s, line_path((0.0, 0.0), (50.0, 0.0)), None, black(2.0), anicraft_geom::Affine::IDENTITY, true);
+    let layer = s.layer;
+    s.selection.extend_on(layer, [line]);
+    run(&mut s, "paint.ink", json!({"x": 50, "y": 40, "color": "#123456", "width": 4}));
+    // The new stretch joins the selected top side into one run, which stays selected.
+    let (hit_layer, hit) = s.hit_test(anicraft_geom::Vec2::new(25.0, 0.0), 2.0).expect("the top side");
+    assert!(s.selection.contains(hit_layer, hit), "the joined run stays selected");
+}
+
+#[test]
+fn ink_bottle_gives_scaled_lines_and_objects_their_local_width() {
+    let mut s = Session::new(anicraft_doc::Document::default());
+    // A raw rectangle drawn at half size and scaled twofold: its fill and four sides.
+    let scale = anicraft_geom::Affine::scale(2.0, 2.0);
+    push_shape(&mut s, rect_path(0.0, 0.0, 50.0, 40.0), red(), None, scale, true);
+    for (a, b) in [((0.0, 0.0), (50.0, 0.0)), ((50.0, 0.0), (50.0, 40.0)), ((50.0, 40.0), (0.0, 40.0)), ((0.0, 40.0), (0.0, 0.0))] {
+        push_shape(&mut s, line_path(a, b), None, black(2.0), scale, true);
+    }
+    run(&mut s, "paint.ink", json!({"x": 50, "y": 40, "color": "#123456", "width": 4}));
+    // Local width times the scale is what draws: the requested 4 on every side.
+    let lines: Vec<_> = s.visible_elements().iter().filter_map(|e| match &e.kind {
+        ElementKind::Shape(sh) if sh.fill.is_none() => sh.stroke.clone(),
+        _ => None,
+    }).collect();
+    assert_eq!(lines.len(), 4);
+    assert!(lines.iter().all(|st| st.width * 2.0 == 4.0), "drawn widths: {:?}", lines.iter().map(|st| st.width * 2.0).collect::<Vec<_>>());
+    // A drawing object at the same scale gets its local width too.
+    let obj = push_shape(&mut s, rect_path(150.0, 0.0, 190.0, 40.0), red(), None, scale, false);
+    run(&mut s, "paint.ink", json!({"x": 340.0, "y": 40.0, "color": "#654321", "width": 4}));
+    let st = s.visible_elements().iter().find(|e| e.id == obj).and_then(|e| match &e.kind {
+        ElementKind::Shape(sh) => sh.stroke.clone(),
+        _ => None,
+    });
+    assert!(st.is_some_and(|st| st.width * 2.0 == 4.0));
+}
+
 #[test]
 fn ink_bottle_on_drawing_object_restyles_it_in_place() {
     let mut s = Session::new(anicraft_doc::Document::default());

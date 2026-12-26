@@ -499,11 +499,15 @@ fn ink(s: &mut Session, p: &Value) -> Result<Value> {
     let line = opt_stroke_style(p, &s.style.line, width)?.unwrap_or_else(|| s.style.line.clone());
     let stroke = Stroke::new(color, width).with_profile(profile).with_style(line);
     let is_raw_fill = {
+        let m = s.editable_keyframe()?.elements.iter().find(|e| e.id == id).map(|e| e.transform);
         let sh = element_shape_mut(s, id)?;
         if sh.merge && sh.fill.is_some() {
             true
         } else {
-            sh.stroke = Some(stroke.clone());
+            sh.stroke = Some(match m {
+                Some(m) => local_stroke(&stroke, &m),
+                None => stroke.clone(),
+            });
             false
         }
     };
@@ -589,43 +593,164 @@ fn push_seg(path: &mut Path, seg: &Seg) {
     }
 }
 
+/// Segment-pair tests the Ink Bottle may make while finding a raw fill's uncovered outline. Past
+/// this it refuses before changing anything (#1042).
+const INK_PAIR_BUDGET: usize = 1 << 20;
+
+/// How close (stage units) a line must lie to a fill's outline to count as lying on it.
+const INK_TOL: f32 = 2.0 * planar::SNAP;
+
+/// `stroke` as a line under transform `m` must store it to draw at the requested width and
+/// dashes: a stroke is scaled by its element's transform, so the requested one is divided by it.
+fn local_stroke(stroke: &Stroke, m: &Affine) -> Stroke {
+    let k = m.mean_scale();
+    if k.is_finite() && k > 0.0 { stroke.scaled(1.0 / k) } else { stroke.clone() }
+}
+
+/// Restyles `e` as the Ink Bottle leaves it: the fill `fill` bare, and the outline `lines` in `stroke`.
+fn restyle_outline(e: &mut Element, fill: ElementId, lines: &[ElementId], stroke: &Stroke) {
+    let (is_fill, is_line) = (e.id == fill, lines.contains(&e.id));
+    let m = e.transform;
+    if let ElementKind::Shape(sh) = &mut e.kind {
+        if is_fill {
+            sh.stroke = None;
+        } else if is_line {
+            sh.stroke = Some(local_stroke(stroke, &m));
+        }
+    }
+}
+
+/// Applies [`restyle_outline`] to the drawing.
+fn commit_outline(s: &mut Session, id: ElementId, lines: &[ElementId], stroke: &Stroke) -> Result<()> {
+    for e in s.editable_keyframe()?.elements_mut_where(|eid| eid == id || lines.contains(&eid)) {
+        restyle_outline(e, id, lines, stroke);
+    }
+    Ok(())
+}
+
+/// A run of a fill's outline that no line covers: its path, and where it starts and ends.
+struct Stretch {
+    path: Path,
+    from: Vec2,
+    to: Vec2,
+}
+
+/// Adds `seg` to the run it continues, or starts a new run.
+fn push_stretch(runs: &mut Vec<Stretch>, seg: &Seg) {
+    let joins = runs.last().is_some_and(|r| r.to.distance(seg.c[0]) <= planar::SNAP);
+    if !joins {
+        runs.push(Stretch { path: Path::new(), from: seg.c[0], to: seg.c[0] });
+    }
+    if let Some(r) = runs.last_mut() {
+        push_seg(&mut r.path, seg);
+        r.to = seg.c[3];
+    }
+}
+
+/// Whether one end of `st` lies on one of the `selected` lines, so that it joins them.
+fn joins_selected(st: &Stretch, selected: &[&Element]) -> bool {
+    [st.from, st.to].into_iter().any(|p| selected.iter().any(|e| mergeable(e).is_some_and(|sh| sh.path.distance_to_edge(p, &e.transform) <= INK_TOL)))
+}
+
+/// A new raw line of `path` (stage space), stroked with `stroke`, its origin at its centre.
+fn outline_element(path: &Path, stroke: &Stroke) -> Element {
+    let c = path.bounds().center();
+    Element {
+        id: ElementId(0),
+        name: String::new(),
+        transform: Affine::translate(c.x, c.y),
+        color: ColorEffect::default(),
+        kind: ElementKind::Shape(Shape {
+            path: Arc::new(path.transformed(&Affine::translate(-c.x, -c.y))),
+            fill: None,
+            stroke: Some(stroke.clone()),
+            fill_rule: FillRule::default(),
+            merge: true,
+            warp: None,
+            primitive: None,
+        }),
+    }
+}
+
+/// The indices of the raw shapes in `els` whose reach meets `area`, bottom to top, closed over
+/// the raw shapes between them: a raw shape in that range whose reach meets one already in the
+/// set joins it, until no more do. Merging raw shapes with each other keeps their order; what
+/// [`reorders`] must refuse is a drawing object or unknown element between them.
+fn touching_in(els: &[Arc<Element>], area: Rect) -> Vec<usize> {
+    let reach_of = |i: usize| els.get(i).and_then(|e| mergeable(e).map(|sh| reach(sh, &e.transform)));
+    let mut set: Vec<usize> = (0..els.len()).filter(|&i| reach_of(i).is_some_and(|r| !r.intersect(&area).is_empty())).collect();
+    loop {
+        let (Some(&lo), Some(&hi)) = (set.first(), set.last()) else { break };
+        let reaches: Vec<Rect> = set.iter().filter_map(|&i| reach_of(i)).collect();
+        let grow: Vec<usize> = (lo + 1..hi)
+            .filter(|k| !set.contains(k))
+            .filter(|&k| reach_of(k).is_some_and(|rk| reaches.iter().any(|r| !r.intersect(&rk).is_empty())))
+            .collect();
+        if grow.is_empty() {
+            break;
+        }
+        set.extend(grow);
+        set.sort_unstable();
+    }
+    set
+}
+
+/// Whether merging the `touching` shapes (indices into `els`, closed by [`touching_in`]) would
+/// move one of them below an element between them that is not merged into it: a drawing object
+/// or an unknown element. Raw shapes between them are already in `touching`, so they never count.
+fn reorders(els: &[Arc<Element>], touching: &[usize]) -> bool {
+    let (Some(&lo), Some(&hi)) = (touching.first(), touching.last()) else { return false };
+    (lo + 1..hi).any(|k| !touching.contains(&k) && els.get(k).is_none_or(|e| mergeable(e).is_none()))
+}
+
 /// Restyles the raw lines running along raw fill `id`'s outline (outer and holes), and adds any
 /// uncovered stretch of the outline as raw line work merged into the drawing (#1041).
 fn ink_raw_fill(s: &mut Session, id: ElementId, stroke: Stroke) -> Result<Value> {
-    const TOL: f32 = 2.0 * planar::SNAP;
+    ink_raw_fill_within(s, id, stroke, INK_PAIR_BUDGET)
+}
+
+/// [`ink_raw_fill`] with at most `budget` segment-pair tests finding the outline's gaps. Past
+/// that it refuses, before anything changes.
+pub(crate) fn ink_raw_fill_within(s: &mut Session, id: ElementId, stroke: Stroke, budget: usize) -> Result<Value> {
     let existing = s.editable_keyframe()?.elements.clone();
     let Some(fill_el) = existing.iter().find(|e| e.id == id) else {
         return Err(EngineError::State("that shape is not on the active layer at this frame".into()));
     };
     let Some(fill_sh) = mergeable(fill_el) else {
-        element_shape_mut(s, id)?.stroke = Some(stroke);
+        element_shape_mut(s, id)?.stroke = Some(local_stroke(&stroke, &fill_el.transform));
         return Ok(json!({"element": id.0}));
     };
     let fill_path = fill_sh.path.transformed(&fill_el.transform);
     let fill_segs: Vec<Seg> = rawgeom::subpaths(&fill_path).into_iter().flat_map(|sub| sub.segs).collect();
     if fill_segs.is_empty() {
-        element_shape_mut(s, id)?.stroke = Some(stroke);
+        element_shape_mut(s, id)?.stroke = Some(local_stroke(&stroke, &fill_el.transform));
         return Ok(json!({"element": id.0}));
     }
-    let fill_bounds = fill_path.bounds().inflate(TOL);
-    let fill_boxes: Vec<Rect> = fill_segs.iter().map(|seg| cubic_bounds(&seg.c).inflate(TOL)).collect();
+    let fill_bounds = fill_path.bounds().inflate(INK_TOL);
+    let fill_boxes: Vec<Rect> = fill_segs.iter().map(|seg| cubic_bounds(&seg.c).inflate(INK_TOL)).collect();
     let mut covered: Vec<Vec<(f32, f32)>> = vec![Vec::new(); fill_segs.len()];
     let mut outline_lines: Vec<ElementId> = Vec::new();
+    // Segment pairs tested so far: the work finding the outline's gaps may take.
+    let mut tests = 0usize;
     for e in &existing {
         let Some(osh) = mergeable(e).filter(|x| x.fill.is_none() && x.stroke.is_some()) else { continue };
-        if osh.path.bounds().transformed(&e.transform).inflate(TOL).intersect(&fill_bounds).is_empty() {
+        if osh.path.bounds().transformed(&e.transform).inflate(INK_TOL).intersect(&fill_bounds).is_empty() {
             continue;
         }
         let line_path = osh.path.transformed(&e.transform);
         let mut hit = false;
         for lsub in rawgeom::subpaths(&line_path) {
             for lseg in &lsub.segs {
-                let lbox = cubic_bounds(&lseg.c).inflate(TOL);
+                let lbox = cubic_bounds(&lseg.c).inflate(INK_TOL);
                 for ((fseg, fbox), spans) in fill_segs.iter().zip(&fill_boxes).zip(&mut covered) {
+                    tests += 1;
+                    if tests > budget {
+                        return Err(EngineError::State("that outline is too big to ink at once; ink a part of it".into()));
+                    }
                     if lbox.intersect(fbox).is_empty() {
                         continue;
                     }
-                    if let Some(span) = shared_stretch(&lseg.c, &fseg.c, TOL) {
+                    if let Some(span) = shared_stretch(&lseg.c, &fseg.c, INK_TOL) {
                         spans.push(span);
                         hit = true;
                     }
@@ -636,80 +761,68 @@ fn ink_raw_fill(s: &mut Session, id: ElementId, stroke: Stroke) -> Result<Value>
             outline_lines.push(e.id);
         }
     }
-    let mut missing = Path::new();
+    let mut runs: Vec<Stretch> = Vec::new();
     for (fseg, mut spans) in fill_segs.iter().zip(covered) {
         if spans.is_empty() {
             if span_len(&fseg.c, 0.0, 1.0) > 1e-4 {
-                push_seg(&mut missing, fseg);
+                push_stretch(&mut runs, fseg);
             }
             continue;
         }
         spans.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut cursor = 0.0f32;
         for (u0, u1) in spans {
-            if u0 > cursor && span_len(&fseg.c, cursor, u0) > TOL {
-                push_seg(&mut missing, &Seg { c: rawgeom::sub(&fseg.c, cursor, u0), line: fseg.line });
+            if u0 > cursor && span_len(&fseg.c, cursor, u0) > INK_TOL {
+                push_stretch(&mut runs, &Seg { c: rawgeom::sub(&fseg.c, cursor, u0), line: fseg.line });
             }
             cursor = cursor.max(u1);
         }
-        if cursor < 1.0 && span_len(&fseg.c, cursor, 1.0) > TOL {
-            push_seg(&mut missing, &Seg { c: rawgeom::sub(&fseg.c, cursor, 1.0), line: fseg.line });
+        if cursor < 1.0 && span_len(&fseg.c, cursor, 1.0) > INK_TOL {
+            push_stretch(&mut runs, &Seg { c: rawgeom::sub(&fseg.c, cursor, 1.0), line: fseg.line });
         }
     }
-    // Restyle every existing line along the fill's outline in full, and keep the fill bare.
-    {
-        let kf = s.editable_keyframe()?;
-        for e in kf.elements_mut_where(|eid| outline_lines.contains(&eid)) {
-            if let ElementKind::Shape(sh) = &mut e.kind {
-                sh.stroke = Some(stroke.clone());
-            }
-        }
-        if let Some(el) = kf.elements_mut_where(|eid| eid == id).into_iter().next()
-            && let ElementKind::Shape(sh) = &mut el.kind
-        {
-            sh.stroke = None;
-        }
-    }
-    if missing.is_empty() {
+    if runs.is_empty() {
+        commit_outline(s, id, &outline_lines, &stroke)?;
         return Ok(ink_result(&outline_lines, id));
     }
-    // Add the uncovered parts of the outline as raw line work and merge them with the drawing.
-    let c = missing.bounds().center();
-    let local = missing.transformed(&Affine::translate(-c.x, -c.y));
-    let outline_el = Element {
-        id: ElementId(s.doc.alloc_id()),
-        name: String::new(),
-        transform: Affine::translate(c.x, c.y),
-        color: ColorEffect::default(),
-        kind: ElementKind::Shape(Shape {
-            path: Arc::new(local),
-            fill: None,
-            stroke: Some(stroke.clone()),
-            fill_rule: FillRule::default(),
-            merge: true,
-            warp: None,
-            primitive: None,
-        }),
-    };
-    let after = s.editable_keyframe()?.elements.clone();
-    let area = match &outline_el.kind {
-        ElementKind::Shape(sh) => reach(sh, &outline_el.transform),
-        _ => Rect::EMPTY,
-    };
-    let touching: Vec<usize> = after
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| mergeable(e).is_some_and(|sh| !reach(sh, &e.transform).intersect(&area).is_empty()))
-        .map(|(i, _)| i)
-        .collect();
+    // The drawing as it will be once restyled. Nothing changes until the checks below pass.
+    let mut after = existing.clone();
+    for e in after.iter_mut() {
+        if e.id == id || outline_lines.contains(&e.id) {
+            restyle_outline(Arc::make_mut(e), id, &outline_lines, &stroke);
+        }
+    }
     let here = s.layer;
+    let selected: Vec<&Element> = after.iter().filter(|e| s.selection.contains(here, e.id) && mergeable(e).is_some_and(|sh| sh.fill.is_none())).map(|e| e.as_ref()).collect();
+    let mut stretches: Vec<(Stretch, bool)> = runs
+        .into_iter()
+        .map(|st| {
+            let joined = joins_selected(&st, &selected);
+            (st, joined)
+        })
+        .collect();
+    // A merged run takes the highest of its parts' selection, so the joining stretches go last.
+    stretches.sort_by_key(|(_, joined)| *joined);
+    let mut outline: Vec<(Element, bool)> = stretches.iter().map(|(st, joined)| (outline_element(&st.path, &stroke), *joined)).collect();
+    let area = outline.iter().fold(Rect::EMPTY, |r, (e, _)| match &e.kind {
+        ElementKind::Shape(sh) => r.union(&reach(sh, &e.transform)),
+        _ => r,
+    });
+    let touching = touching_in(&after, area);
+    if reorders(&after, &touching) {
+        return Err(EngineError::State("that outline runs under a drawing object here; ink it after moving the object, so the drawing keeps its stacking".into()));
+    }
+    commit_outline(s, id, &outline_lines, &stroke)?;
+    for (el, _) in outline.iter_mut() {
+        el.id = ElementId(s.doc.alloc_id());
+    }
+    let new_part = touching.len();
     let mut parts: Vec<Part> = touching.iter().filter_map(|&i| after.get(i)).map(|e| Part::Shape(e.as_ref(), s.selection.contains(here, e.id))).collect();
-    let new_part = parts.len();
-    parts.push(Part::Shape(&outline_el, false));
+    parts.extend(outline.iter().map(|(e, joined)| Part::Shape(e, *joined)));
     let Some(rm) = merge::remerge_with(s, &parts, None) else {
         // Merge declined (too many segments): only stroke the fill itself when it has no lines.
         if outline_lines.is_empty() {
-            element_shape_mut(s, id)?.stroke = Some(stroke);
+            element_shape_mut(s, id)?.stroke = Some(local_stroke(&stroke, &fill_el.transform));
             return Ok(json!({"element": id.0}));
         }
         return Ok(ink_result(&outline_lines, id));
@@ -717,7 +830,7 @@ fn ink_raw_fill(s: &mut Session, id: ElementId, stroke: Stroke) -> Result<Value>
     let gone: Vec<ElementId> = touching.iter().filter_map(|&i| after.get(i)).map(|e| e.id).collect();
     let mut changed: Vec<ElementId> = outline_lines.iter().copied().filter(|eid| !gone.contains(eid)).collect();
     for &(piece, part) in &rm.from {
-        let from_outline = part == new_part || touching.get(part).and_then(|&i| after.get(i)).is_some_and(|e| outline_lines.contains(&e.id));
+        let from_outline = part >= new_part || touching.get(part).and_then(|&i| after.get(i)).is_some_and(|e| outline_lines.contains(&e.id));
         if from_outline && !changed.contains(&piece) {
             changed.push(piece);
         }
