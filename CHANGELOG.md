@@ -2,11 +2,15 @@
 
 ## Unreleased
 
+* **A background for the Frame Picker's pictures** (#984; reported by ssyah00). Frames now sit
+  on the document's Stage colour instead of the panel's, so black artwork shows in a dark theme
+  and white artwork in a light one. **Background** in the panel also offers Light, Dark and
+  Checkerboard; the choice is kept from session to session and changes neither the artwork nor
+  exports.
 * **Ink Bottle on a raw fill restyles its outline instead of adding one behind it** (#1041, reported by aaronzuefeldt).
   Clicking inside a merge-drawing fill with the **Ink Bottle** (**S**) now updates the lines
   running along its outer outline and holes in place (and adds raw line work for any missing
   part of the outline) instead of stroking the fill element underneath the existing lines.
-
 * **Document Settings from the stage menu** (#1023, reported by viktorbob). Right-click an empty
   spot of the stage and choose **Document Settings** (also Modify › Document Settings, Ctrl+J).
 * **Create Classic Tween, Create Shape Tween and Remove Tween act on every selected layer** (#985).

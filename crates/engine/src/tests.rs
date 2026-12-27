@@ -2016,26 +2016,108 @@ fn ink_state(s: &Session) -> InkState {
     (order(s), shapes_on_layer(s), s.selection.clone(), s.history_len())
 }
 
+/// Inks `fill` with the preflight limited to `preflight` (discovery isn't limited), expecting a
+/// refusal that leaves everything as it was.
+fn assert_preflight_refuses(s: &mut Session, fill: anicraft_doc::ElementId, preflight: usize) {
+    let before = ink_state(s);
+    let stroke = anicraft_doc::Stroke::new(anicraft_doc::Rgba::hex(0x123456), 4.0);
+    let err = crate::cmds_paint::ink_raw_fill_within(s, fill, stroke, usize::MAX, preflight).expect_err("the preflight refuses");
+    assert!(err.to_string().contains("too busy"), "refused by the preflight: {err}");
+    assert_eq!(ink_state(s), before, "order, strokes, selection and history unchanged");
+}
+
+/// Whether the same ink goes through with the preflight limited to `preflight`.
+fn preflight_passes(s: &mut Session, fill: anicraft_doc::ElementId, preflight: usize) -> bool {
+    let stroke = anicraft_doc::Stroke::new(anicraft_doc::Rgba::hex(0x123456), 4.0);
+    crate::cmds_paint::ink_raw_fill_within(s, fill, stroke, usize::MAX, preflight).is_ok()
+}
+
 #[test]
-fn ink_bottle_refuses_a_busy_merge_before_changing_anything() {
-    // Discovery gets an unlimited budget, so only the preflight's work can refuse here.
-    for selected in [true, false] {
+fn ink_bottle_refuses_a_costly_selection_scan_before_changing_anything() {
+    // A fill with half its top side drawn, and a line of 1000 commands far away from it.
+    let drawing = |selected: bool| {
         let mut s = Session::new(anicraft_doc::Document::default());
         let fill = push_shape(&mut s, rect_path(0.0, 0.0, 100.0, 80.0), red(), None, anicraft_geom::Affine::IDENTITY, true);
-        let line = push_shape(&mut s, line_path((0.0, 0.0), (50.0, 0.0)), None, black(2.0), anicraft_geom::Affine::IDENTITY, true);
+        push_shape(&mut s, line_path((0.0, 0.0), (50.0, 0.0)), None, black(2.0), anicraft_geom::Affine::IDENTITY, true);
+        let mut long = anicraft_geom::Path::new();
+        long.move_to(anicraft_geom::Vec2::new(500.0, 500.0));
+        for i in 1..1000 {
+            long.line_to(anicraft_geom::Vec2::new(500.0 + i as f32, 500.0 + (i % 2) as f32));
+        }
+        let long = push_shape(&mut s, long, None, black(2.0), anicraft_geom::Affine::IDENTITY, true);
         if selected {
             let layer = s.layer;
-            s.selection.extend_on(layer, [line]);
+            s.selection.extend_on(layer, [long]);
         }
-        let before = ink_state(&s);
-        let stroke = anicraft_doc::Stroke::new(anicraft_doc::Rgba::hex(0x123456), 4.0);
-        // A preflight limit of zero refuses at its first charge: the selected path scan when a
-        // line is selected, else the reach closure. The message says which check ran out.
-        let err = crate::cmds_paint::ink_raw_fill_within(&mut s, fill, stroke.clone(), usize::MAX, 0).expect_err("the preflight refuses");
-        assert!(err.to_string().contains("too busy"), "refused by the preflight: {err}");
-        assert_eq!(ink_state(&s), before, "order, strokes, selection and history unchanged (selected: {selected})");
-        assert!(crate::cmds_paint::ink_raw_fill_within(&mut s, fill, stroke, usize::MAX, usize::MAX).is_ok(), "the same ink goes through with room");
-    }
+        (s, fill)
+    };
+    // Finding every shape's reach scans the long line once; looking for a selected line at the
+    // two ends of the missing outline scans it twice more. 1500 covers the first alone.
+    let (mut s, fill) = drawing(false);
+    assert!(preflight_passes(&mut s, fill, 1500), "nothing selected: only the reach scan is charged");
+    let (mut s, fill) = drawing(true);
+    assert_preflight_refuses(&mut s, fill, 1500);
+    assert!(preflight_passes(&mut s, fill, 3500), "the same ink goes through with room");
+    // The reach scan is charged by the commands it reads.
+    let (mut s, fill) = drawing(false);
+    assert_preflight_refuses(&mut s, fill, 500);
+}
+
+#[test]
+fn ink_bottle_refuses_a_costly_reach_closure_before_changing_anything() {
+    // A fill, a line over its top side that runs on to the right, and twelve links leading away
+    // from that line's end, each reaching only the one before it. Nothing is selected.
+    let drawing = |between: bool| {
+        let mut s = Session::new(anicraft_doc::Document::default());
+        let id = anicraft_geom::Affine::IDENTITY;
+        let fill = push_shape(&mut s, rect_path(0.0, 0.0, 100.0, 80.0), red(), None, id, true);
+        let top = line_path((0.0, 0.0), (300.0, 0.0));
+        if !between {
+            push_shape(&mut s, top.clone(), None, black(2.0), id, true);
+        }
+        for i in 0..12 {
+            let x = 290.0 + 100.0 * i as f32;
+            push_shape(&mut s, line_path((x, -5.0), (x + 110.0, 5.0)), None, black(2.0), id, true);
+        }
+        if between {
+            push_shape(&mut s, top, None, black(2.0), id, true);
+        }
+        (s, fill)
+    };
+    // With the links above both, none lies between the merged shapes and there is no closure.
+    let (mut s, fill) = drawing(false);
+    assert!(preflight_passes(&mut s, fill, 100), "the scans alone fit in 100");
+    // Between them, each pass takes in one more link: about 1400 for the passes and 440 for the
+    // reaches compared. The scans and the stacking check come to about 230, so 1750 is refused
+    // only while the passes and the comparisons are both charged.
+    let (mut s, fill) = drawing(true);
+    assert_preflight_refuses(&mut s, fill, 1750);
+    assert!(preflight_passes(&mut s, fill, 2500), "the same ink goes through with room");
+}
+
+#[test]
+fn ink_bottle_checks_a_dash_only_on_what_it_strokes() {
+    let dash = json!({"color": "#123456", "width": 4, "dash": [9000, 9000]});
+    let at = |x: f32, y: f32| {
+        let mut p = dash.clone();
+        p["x"] = json!(x);
+        p["y"] = json!(y);
+        p
+    };
+    let half = anicraft_geom::Affine::scale(0.5, 0.5);
+    // A half-scale raw fill can't store that dash, but its outline is new line work that can.
+    let mut s = Session::new(anicraft_doc::Document::default());
+    push_shape(&mut s, rect_path(0.0, 0.0, 200.0, 160.0), red(), None, half, true);
+    s.execute("paint.ink", &at(50.0, 40.0)).expect("the new outline stores the dash");
+    let lines: Vec<_> = shapes_on_layer(&s).into_iter().filter(|(_, f, _)| f.is_none()).collect();
+    assert!(!lines.is_empty() && lines.iter().all(|(_, _, st)| st.as_ref().is_some_and(|st| st.style.dash == anicraft_doc::Dash::dashed(9000.0, 9000.0))));
+    // A half-scale drawing object is stroked itself: refused rather than shortened.
+    let mut s = Session::new(anicraft_doc::Document::default());
+    push_shape(&mut s, rect_path(0.0, 0.0, 200.0, 160.0), red(), None, half, false);
+    let before = ink_state(&s);
+    let err = s.execute("paint.ink", &at(50.0, 40.0)).expect_err("the dash would be shortened");
+    assert!(err.to_string().contains("too long"), "{err}");
+    assert_eq!(ink_state(&s), before);
 }
 
 #[test]

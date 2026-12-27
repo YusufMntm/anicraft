@@ -506,7 +506,10 @@ fn ink(s: &mut Session, p: &Value) -> Result<Value> {
             true
         } else {
             sh.stroke = Some(match m {
-                Some(m) => local_stroke(&stroke, &m),
+                Some(m) => {
+                    ensure_dash_fits(&m, &stroke)?;
+                    local_stroke(&stroke, &m)
+                }
                 None => stroke.clone(),
             });
             false
@@ -649,7 +652,7 @@ fn push_stretch(runs: &mut Vec<Stretch>, seg: &Seg) {
 }
 
 /// Deterministic work the Ink Bottle's preflight may spend before it changes anything: one unit
-/// per reach comparison and per path command scanned. Past the limit it refuses (#1042).
+/// per reach comparison and per path command or flattened line scanned. Past the limit it refuses (#1042).
 struct Work {
     left: usize,
 }
@@ -674,12 +677,12 @@ impl Work {
 }
 
 /// Whether one end of `st` lies on one of the `selected` lines, so that it joins them. Each
-/// selected path scanned is charged to `work`.
+/// selected path scanned is charged to `work` by the lines it flattens to.
 fn joins_selected(st: &Stretch, selected: &[&Element], work: &mut Work) -> Result<bool> {
     for p in [st.from, st.to] {
         for e in selected {
             let Some(sh) = mergeable(e) else { continue };
-            work.spend(sh.path.cmds.len().max(1))?;
+            work.spend(sh.path.edge_cost(&e.transform).max(1))?;
             if sh.path.distance_to_edge(p, &e.transform) <= INK_TOL {
                 return Ok(true);
             }
@@ -713,23 +716,27 @@ fn outline_element(path: &Path, stroke: &Stroke) -> Element {
 /// set joins it, until no more do. Merging raw shapes with each other keeps their order; what
 /// [`reorders`] must refuse is a drawing object or unknown element between them.
 fn touching_in(els: &[Arc<Element>], area: Rect, work: &mut Work) -> Result<Vec<usize>> {
-    let reach_of = |i: usize| els.get(i).and_then(|e| mergeable(e).map(|sh| reach(sh, &e.transform)));
+    // Each reach scans its path's commands, so it is found (and charged for) once, up front.
+    let mut reach_of: Vec<Option<Rect>> = Vec::with_capacity(els.len());
     let mut set: Vec<usize> = Vec::new();
-    for i in 0..els.len() {
-        work.spend(1)?;
-        if reach_of(i).is_some_and(|r| !r.intersect(&area).is_empty()) {
+    for (i, e) in els.iter().enumerate() {
+        let sh = mergeable(e);
+        work.spend(sh.map_or(1, |sh| sh.path.cmds.len().max(1)))?;
+        let r = sh.map(|sh| reach(sh, &e.transform));
+        if r.is_some_and(|r| !r.intersect(&area).is_empty()) {
             set.push(i);
         }
+        reach_of.push(r);
     }
     while let (Some(&lo), Some(&hi)) = (set.first(), set.last()) {
-        let reaches: Vec<Rect> = set.iter().filter_map(|&i| reach_of(i)).collect();
+        let reaches: Vec<Rect> = set.iter().filter_map(|&i| reach_of.get(i).copied().flatten()).collect();
         let mut grow: Vec<usize> = Vec::new();
         for k in lo + 1..hi {
             work.spend(1 + set.len())?;
             if set.contains(&k) {
                 continue;
             }
-            let Some(rk) = reach_of(k) else { continue };
+            let Some(rk) = reach_of.get(k).copied().flatten() else { continue };
             for r in &reaches {
                 work.spend(1)?;
                 if !r.intersect(&rk).is_empty() {
@@ -776,12 +783,19 @@ fn dash_clamps(stroke: &Stroke, m: &Affine) -> bool {
     }
 }
 
-/// Refuses to restyle `e` with `stroke` when [`dash_clamps`] would shorten its dashes.
-fn ensure_dash_fits(e: &Element, stroke: &Stroke) -> Result<()> {
-    if dash_clamps(stroke, &e.transform) {
+/// Refuses to give `stroke` to a shape under transform `m` when [`dash_clamps`] would shorten its dashes.
+fn ensure_dash_fits(m: &Affine, stroke: &Stroke) -> Result<()> {
+    if dash_clamps(stroke, m) {
         return Err(EngineError::State("that dash is too long for a shape this small here; use a shorter dash or a larger shape".into()));
     }
     Ok(())
+}
+
+/// Strokes the fill `fill` itself, for a fill that gets no outline lines of its own.
+fn stroke_fill(s: &mut Session, fill: &Element, stroke: &Stroke) -> Result<Value> {
+    ensure_dash_fits(&fill.transform, stroke)?;
+    element_shape_mut(s, fill.id)?.stroke = Some(local_stroke(stroke, &fill.transform));
+    Ok(json!({"element": fill.id.0}))
 }
 
 /// Restyles the raw lines running along raw fill `id`'s outline (outer and holes), and adds any
@@ -798,16 +812,13 @@ pub(crate) fn ink_raw_fill_within(s: &mut Session, id: ElementId, stroke: Stroke
     let Some(fill_el) = existing.iter().find(|e| e.id == id) else {
         return Err(EngineError::State("that shape is not on the active layer at this frame".into()));
     };
-    ensure_dash_fits(fill_el, &stroke)?;
     let Some(fill_sh) = mergeable(fill_el) else {
-        element_shape_mut(s, id)?.stroke = Some(local_stroke(&stroke, &fill_el.transform));
-        return Ok(json!({"element": id.0}));
+        return stroke_fill(s, fill_el, &stroke);
     };
     let fill_path = fill_sh.path.transformed(&fill_el.transform);
     let fill_segs: Vec<Seg> = rawgeom::subpaths(&fill_path).into_iter().flat_map(|sub| sub.segs).collect();
     if fill_segs.is_empty() {
-        element_shape_mut(s, id)?.stroke = Some(local_stroke(&stroke, &fill_el.transform));
-        return Ok(json!({"element": id.0}));
+        return stroke_fill(s, fill_el, &stroke);
     }
     let fill_bounds = fill_path.bounds().inflate(INK_TOL);
     let fill_boxes: Vec<Rect> = fill_segs.iter().map(|seg| cubic_bounds(&seg.c).inflate(INK_TOL)).collect();
@@ -846,7 +857,7 @@ pub(crate) fn ink_raw_fill_within(s: &mut Session, id: ElementId, stroke: Stroke
     }
     for eid in &outline_lines {
         if let Some(e) = existing.iter().find(|e| e.id == *eid) {
-            ensure_dash_fits(e, &stroke)?;
+            ensure_dash_fits(&e.transform, &stroke)?;
         }
     }
     let mut runs: Vec<Stretch> = Vec::new();
@@ -912,8 +923,7 @@ pub(crate) fn ink_raw_fill_within(s: &mut Session, id: ElementId, stroke: Stroke
     let Some(rm) = merge::remerge_with(s, &parts, None) else {
         // Merge declined (too many segments): only stroke the fill itself when it has no lines.
         if outline_lines.is_empty() {
-            element_shape_mut(s, id)?.stroke = Some(local_stroke(&stroke, &fill_el.transform));
-            return Ok(json!({"element": id.0}));
+            return stroke_fill(s, fill_el, &stroke);
         }
         return Ok(ink_result(&outline_lines, id));
     };
