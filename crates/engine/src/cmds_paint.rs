@@ -805,6 +805,12 @@ fn stroke_fill(s: &mut Session, fill: &Element, stroke: &Stroke) -> Result<Value
 
 /// Restyles the raw lines running along raw fill `id`'s outline (outer and holes), and adds any
 /// uncovered stretch of the outline as raw line work merged into the drawing (#1041).
+///
+/// Scope (#1042): a raw line counts as running along the outline when any of its stretch lies on
+/// the outline (see [`shared_stretch`]). Each such line is one element, so it is restyled whole,
+/// including any tail that runs past the contour. Such a tail is restyled too; a line that only
+/// touches the outline at a point is not restyled. A line shared by two shapes restyles for both.
+/// Refusals (the budgets, the dash check and the stacking check) happen before anything changes.
 fn ink_raw_fill(s: &mut Session, id: ElementId, stroke: Stroke) -> Result<Value> {
     ink_raw_fill_within(s, id, stroke, INK_PAIR_BUDGET, INK_PAIR_BUDGET, INK_SCAN_BUDGET)
 }

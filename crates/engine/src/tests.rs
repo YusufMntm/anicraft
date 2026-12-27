@@ -1957,6 +1957,35 @@ fn ink_bottle_on_raw_fill_with_hole_restyles_the_hole_lines() {
     assert!(lines.iter().all(|(_, _, st)| st.as_ref().is_some_and(|st| st.color == anicraft_doc::Rgba::hex(0x6600cc) && st.width == 6.0)), "outer and hole lines all changed");
 }
 
+#[test]
+fn ink_bottle_restyles_a_line_past_the_outline_as_a_whole() {
+    // A raw line along the top side that runs 40 units past the top-left corner: its tail lies
+    // outside the contour. The line is one element, so the Ink Bottle restyles all of it (#1042).
+    let mut s = Session::new(anicraft_doc::Document::default());
+    run(&mut s, "draw.rect", json!({"x": 0, "y": 0, "w": 100, "h": 80, "fill": "#ff0000", "stroke": null, "object": false}));
+    let fill = s.visible_elements().iter().find(|e| matches!(&e.kind, ElementKind::Shape(sh) if sh.fill.is_some())).map(|e| e.id).expect("a fill");
+    push_shape(&mut s, line_path((-40.0, 0.0), (100.0, 0.0)), None, black(2.0), anicraft_geom::Affine::IDENTITY, true);
+    let before = ink_state(&s);
+    let stroke = anicraft_doc::Stroke::new(anicraft_doc::Rgba::hex(0x123456), 4.0);
+    // The tail line is tested against the fill's four sides, so a budget of three refuses, changing nothing.
+    assert!(crate::cmds_paint::ink_raw_fill_within(&mut s, fill, stroke, 3, usize::MAX, usize::MAX).is_err());
+    assert_eq!(ink_state(&s), before, "refused before any change, tail included");
+    run(&mut s, "paint.ink", json!({"x": 50, "y": 40, "color": "#123456", "width": 4}));
+    let stroke_at = |s: &Session, x: f32, y: f32| {
+        let (_, id) = s.hit_test(anicraft_geom::Vec2::new(x, y), 2.0).unwrap_or_else(|| panic!("nothing at ({x}, {y})"));
+        let el = s.visible_elements().into_iter().find(|e| e.id == id).unwrap();
+        let ElementKind::Shape(sh) = &el.kind else { panic!() };
+        sh.stroke.clone().unwrap()
+    };
+    // The tail outside the contour takes the new stroke, as the part on the outline does.
+    for (x, y) in [(-38.0, 0.0), (-20.0, 0.0), (50.0, 0.0)] {
+        let st = stroke_at(&s, x, y);
+        assert_eq!((st.color, st.width), (anicraft_doc::Rgba::hex(0x123456), 4.0), "expected the new stroke at ({x}, {y})");
+    }
+    // The fill stays bare.
+    assert!(shapes_on_layer(&s).iter().filter(|(_, f, _)| f.is_some()).all(|(_, _, st)| st.is_none()));
+}
+
 /// A closed raw outline (or fill) of the rectangle `x0..x1` by `y0..y1`, in its own space.
 fn rect_path(x0: f32, y0: f32, x1: f32, y1: f32) -> anicraft_geom::Path {
     let mut p = anicraft_geom::Path::new();
