@@ -2000,10 +2000,10 @@ fn ink_bottle_refuses_an_outline_it_cannot_finish_before_changing_anything() {
     let before = shapes_on_layer(&s);
     let stroke = anicraft_doc::Stroke::new(anicraft_doc::Rgba::hex(0x123456), 4.0);
     // Four sides make sixteen segment pairs; a budget of three cannot finish, so nothing moves.
-    assert!(crate::cmds_paint::ink_raw_fill_within(&mut s, fill, stroke.clone(), 3, usize::MAX).is_err());
+    assert!(crate::cmds_paint::ink_raw_fill_within(&mut s, fill, stroke.clone(), 3, usize::MAX, usize::MAX).is_err());
     assert_eq!(shapes_on_layer(&s), before, "refused before any change");
     // The same outline with room to finish is restyled.
-    assert!(crate::cmds_paint::ink_raw_fill_within(&mut s, fill, stroke, 16, usize::MAX).is_ok());
+    assert!(crate::cmds_paint::ink_raw_fill_within(&mut s, fill, stroke, 16, usize::MAX, usize::MAX).is_ok());
     assert!(shapes_on_layer(&s).iter().filter(|(_, f, _)| f.is_none()).all(|(_, _, st)| st.as_ref().is_some_and(|st| st.color == anicraft_doc::Rgba::hex(0x123456))));
 }
 
@@ -2021,7 +2021,7 @@ fn ink_state(s: &Session) -> InkState {
 fn assert_preflight_refuses(s: &mut Session, fill: anicraft_doc::ElementId, preflight: usize) {
     let before = ink_state(s);
     let stroke = anicraft_doc::Stroke::new(anicraft_doc::Rgba::hex(0x123456), 4.0);
-    let err = crate::cmds_paint::ink_raw_fill_within(s, fill, stroke, usize::MAX, preflight).expect_err("the preflight refuses");
+    let err = crate::cmds_paint::ink_raw_fill_within(s, fill, stroke, usize::MAX, preflight, usize::MAX).expect_err("the preflight refuses");
     assert!(err.to_string().contains("too busy"), "refused by the preflight: {err}");
     assert_eq!(ink_state(s), before, "order, strokes, selection and history unchanged");
 }
@@ -2029,7 +2029,7 @@ fn assert_preflight_refuses(s: &mut Session, fill: anicraft_doc::ElementId, pref
 /// Whether the same ink goes through with the preflight limited to `preflight`.
 fn preflight_passes(s: &mut Session, fill: anicraft_doc::ElementId, preflight: usize) -> bool {
     let stroke = anicraft_doc::Stroke::new(anicraft_doc::Rgba::hex(0x123456), 4.0);
-    crate::cmds_paint::ink_raw_fill_within(s, fill, stroke, usize::MAX, preflight).is_ok()
+    crate::cmds_paint::ink_raw_fill_within(s, fill, stroke, usize::MAX, preflight, usize::MAX).is_ok()
 }
 
 #[test]
@@ -2133,11 +2133,77 @@ fn ink_bottle_refuses_a_dash_the_scaled_line_would_clamp_before_changing_anythin
         st.style.dash = anicraft_doc::Dash::dashed(on, on);
         st
     };
-    let err = crate::cmds_paint::ink_raw_fill_within(&mut s, fill, dashed(9000.0), usize::MAX, usize::MAX).expect_err("the dash would clamp");
+    let err =
+        crate::cmds_paint::ink_raw_fill_within(&mut s, fill, dashed(9000.0), usize::MAX, usize::MAX, usize::MAX).expect_err("the dash would clamp");
     assert!(err.to_string().contains("too long"), "{err}");
     assert_eq!(ink_state(&s), before, "refused before any change");
     // A dash that fits the stored range at that scale is restyled.
-    assert!(crate::cmds_paint::ink_raw_fill_within(&mut s, fill, dashed(4000.0), usize::MAX, usize::MAX).is_ok());
+    assert!(crate::cmds_paint::ink_raw_fill_within(&mut s, fill, dashed(4000.0), usize::MAX, usize::MAX, usize::MAX).is_ok());
+}
+
+/// A red raw fill of a 100 by 80 rectangle with its four sides drawn as lines (a complete
+/// outline), and `far` more lines a long way off that the outline has to be looked for past.
+fn walled_fill(far: usize) -> (Session, anicraft_doc::ElementId) {
+    let mut s = Session::new(anicraft_doc::Document::default());
+    let id = anicraft_geom::Affine::IDENTITY;
+    let fill = push_shape(&mut s, rect_path(0.0, 0.0, 100.0, 80.0), red(), None, id, true);
+    for (a, b) in [((0.0, 0.0), (100.0, 0.0)), ((100.0, 0.0), (100.0, 80.0)), ((100.0, 80.0), (0.0, 80.0)), ((0.0, 80.0), (0.0, 0.0))] {
+        push_shape(&mut s, line_path(a, b), None, black(2.0), id, true);
+    }
+    for i in 0..far {
+        let x = 1000.0 + 10.0 * i as f32;
+        push_shape(&mut s, line_path((x, 1000.0), (x + 5.0, 1000.0)), None, black(2.0), id, true);
+    }
+    (s, fill)
+}
+
+/// Inks the fill of [`walled_fill`] with the lookup budget `scan` (pairs and merge unlimited).
+fn ink_with_scan(s: &mut Session, fill: anicraft_doc::ElementId, scan: usize) -> crate::Result<serde_json::Value> {
+    let stroke = anicraft_doc::Stroke::new(anicraft_doc::Rgba::hex(0x123456), 4.0);
+    crate::cmds_paint::ink_raw_fill_within(s, fill, stroke, usize::MAX, usize::MAX, scan)
+}
+
+/// The least lookup budget that lets [`walled_fill`]`(far)` through, found by bisection so the
+/// test follows the meter rather than a figure chosen in advance.
+fn least_scan(far: usize) -> usize {
+    let (mut lo, mut hi) = (0usize, 1usize << 20);
+    let (mut s, fill) = walled_fill(far);
+    assert!(ink_with_scan(&mut s, fill, hi).is_ok());
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        let (mut s, fill) = walled_fill(far);
+        if ink_with_scan(&mut s, fill, mid).is_ok() { hi = mid } else { lo = mid }
+    }
+    hi
+}
+
+#[test]
+fn ink_bottle_refuses_a_lookup_past_its_bound_before_changing_anything() {
+    let least = least_scan(40);
+    // Just short of the bound: refused, and the artwork, selection and history are as they were.
+    let (mut s, fill) = walled_fill(40);
+    let before = ink_state(&s);
+    let err = ink_with_scan(&mut s, fill, least - 1).expect_err("the lookups refuse");
+    assert!(err.to_string().contains("too busy"), "refused by the lookups: {err}");
+    assert_eq!(ink_state(&s), before, "refused before any change");
+    // At the bound it goes through.
+    let (mut s, fill) = walled_fill(40);
+    assert!(ink_with_scan(&mut s, fill, least).is_ok(), "the bound is enough");
+    // The lookups over the drawing are charged: more lines to read need a bigger budget.
+    assert!(least > least_scan(0), "the far lines are read, so they cost budget");
+}
+
+#[test]
+fn ink_bottle_authors_a_complete_outline_the_same_way_each_time() {
+    let run = || {
+        let (mut s, fill) = walled_fill(40);
+        let out = ink_with_scan(&mut s, fill, usize::MAX).expect("the complete outline is within the bound");
+        (out, ink_state(&s))
+    };
+    let first = run();
+    let outline = first.0["elements"].as_array().map_or(0, |a| a.len());
+    assert!(outline > 1, "the four sides are named: {}", first.0);
+    assert_eq!(run(), first, "the same output and the same drawing on every run");
 }
 
 #[test]
