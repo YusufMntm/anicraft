@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+* **A background for the Frame Picker's pictures** (#984; reported by ssyah00). Frames now sit
+  on the document's Stage colour instead of the panel's, so black artwork shows in a dark theme
+  and white artwork in a light one. **Background** in the panel also offers Light, Dark and
+  Checkerboard; the choice is kept from session to session and changes neither the artwork nor
+  exports.
+* **Document Settings from the stage menu** (#1023, reported by viktorbob). Right-click an empty
+  spot of the stage and choose **Document Settings** (also Modify › Document Settings, Ctrl+J).
 * **Import Image Sequence** (#999, backlog P-037). **File › Import › Import Image Sequence…**
   (`file.import_image_sequence`) takes any one picture of a numbered run, such as a PNG
   sequence rendered elsewhere, and brings the whole run in as keyframes on a new layer from the
