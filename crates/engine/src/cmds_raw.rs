@@ -602,7 +602,8 @@ fn led_by_selection(s: &Session) -> HashSet<LayerId> {
 /// applied) on the layers the snap scope takes, `own` being the layers of what moves: only the
 /// outlines within `radius` of one of `at`. `own` goes first, so it is kept when there is too
 /// much to look at. With `shapes_only` (a dragged selection or point), symbols, groups, text and
-/// whatever else is no shape of its own are no targets. What a mask hides is none either. Leaves out the anchors
+/// whatever else is no shape of its own are no targets. What a mask hides is none either, nor a shape with
+/// neither fill nor line. Leaves out the anchors
 /// `skip_point(layer, element, cmd)` and the segments
 /// `skip_seg(layer, element, cmd)` says move along.
 fn targets(s: &Session, own: &[LayerId], at: &[Vec2], radius: f32, shapes_only: bool, skip_point: impl Fn(LayerId, ElementId, usize) -> bool, skip_seg: impl Fn(LayerId, ElementId, usize) -> bool) -> Targets {
@@ -627,6 +628,11 @@ fn targets(s: &Session, own: &[LayerId], at: &[Vec2], radius: f32, shapes_only: 
     for item in first.chain(rest).filter(|i| taken.contains(&i.layer)) {
         if t.points.len() + t.segs.len() > MAX_TARGETS {
             break;
+        }
+        // A shape with neither fill nor line shows only as an outline (which mask artwork never is).
+        let outlined = item.outline.is_some() && item.masks.is_none();
+        if item.fill.is_none() && item.stroke.is_none() && !outlined {
+            continue;
         }
         let pad = item.stroke.as_ref().map_or(0.0, |st| st.reach() * item.transform.mean_scale());
         let near = item.path.bounds().transformed(&item.transform).inflate(pad + radius);

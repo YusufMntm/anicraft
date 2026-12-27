@@ -391,3 +391,30 @@ fn artwork_that_follows_the_dragged_object_does_not_attract_it() {
         assert_eq!(r["snapped"].is_null(), follows, "{r}");
     }
 }
+
+#[test]
+fn a_shape_with_no_fill_and_no_line_is_a_target_only_where_its_layer_shows_outlines() {
+    // A rectangle on another layer with its left side at x = 100: filled, then with the fill
+    // taken off, then that with the layer shown as outlines.
+    let scene = |filled: bool, outlines: bool| {
+        let (mut s, art, instance) = art();
+        new_layer(&mut s);
+        run(&mut s, "draw.rect", json!({"x": 100, "y": -100, "w": 50, "h": 200, "fill": "#0000ff", "stroke": null, "object": true}));
+        if !filled {
+            run(&mut s, "element.set_fill", json!({"on": false}));
+        }
+        if outlines {
+            run(&mut s, "layer.toggle_outline", json!({}));
+        }
+        let item = s.display_list().items.last().cloned().unwrap();
+        assert_eq!((item.fill.is_some(), item.stroke.is_some(), item.outline.is_some()), (filled, false, outlines));
+        run(&mut s, "layer.select", json!({"layer": art.0}));
+        run(&mut s, "edit.deselect", json!({}));
+        (s, instance)
+    };
+    for (filled, outlines, want) in [(true, false, true), (false, false, false), (false, true, true)] {
+        let (mut s, instance) = scene(filled, outlines);
+        let got = [drag_selection(&mut s, instance), drag_point(&mut scene(filled, outlines).0), draw_point(&mut scene(filled, outlines).0)];
+        assert_eq!(got, [want; 3], "[selection, point, drawing], filled: {filled}, outlines: {outlines}");
+    }
+}
