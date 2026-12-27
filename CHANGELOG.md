@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+* **A step-by-step guide to setting up ffmpeg for video** (#1064, in part). The guide's Video
+  section now has **Setting up ffmpeg** for Windows, macOS, Linux and FreeBSD: where to get it,
+  how to put it on your path or set `ANICRAFT_FFMPEG`, how to check for the encoders WebM and
+  MP4 need, and why WebM is the royalty-free default. The troubleshooting page lists
+  the causes of a failed video export or import. The message AniCraft shows when ffmpeg can't be
+  started now names that section.
 * **A background for the Frame Picker's pictures** (#984; reported by ssyah00). Frames now sit
   on the document's Stage colour instead of the panel's, so black artwork shows in a dark theme
   and white artwork in a light one. **Background** in the panel also offers Light, Dark and
@@ -20,6 +26,10 @@
   now creates or removes tweens on every selected layer whose span meets the selection, in one
   undo step. **Remove Tween** stays available whenever at least one selected layer has a tween
   in the selection, leaving layers without tweens unchanged.
+* **Shapes with a single gap in their outline fill whole** (#1018). A Flash (.fla) or XFL shape
+  whose outline has one gap, such as one that stops short of a corner, now fills its whole area;
+  only that gap is bridged, instead of the fill cutting straight across the shape. An outline
+  with several gaps still closes each run on its own, so its fill can still cut across the shape.
 
 ## 0.4.0 (2026-12-19)
 
@@ -168,6 +178,10 @@
   cursor and the underlines under preedit characters now use theme colours too, and a focused text
   field's outline is drawn in the text colour.
 
+* **Lottie export keeps slow-starting eases after a hold as Bézier keys** (#757, reported by
+  henok-ts): when a held property starts moving gently with a slow-starting ease (such as Quad In,
+  Cubic In or Back In), Lottie export no longer swallows the ease's first frame into the hold and
+  breaks the motion into extra keys.
 * **Guide layers inside a symbol stay inside the symbol** (#761, reported by T3rragon): plain
   and motion-guide layers on a symbol's timeline no longer show or answer clicks on a parent
   timeline's stage; they appear only while editing that symbol (including edit-in-place, on the
