@@ -949,7 +949,9 @@ pub(crate) fn ink_raw_fill_within(s: &mut Session, id: ElementId, stroke: Stroke
     let mut parts: Vec<Part> =
         touching.iter().filter_map(|&i| after.get(i)).map(|e| Part::Shape(e.as_ref(), s.selection.contains(here, e.id))).collect();
     parts.extend(outline.iter().map(|(e, joined)| Part::Shape(e, *joined)));
-    let Some(rm) = merge::remerge_with(s, &parts, None) else {
+    // Run-aware, as the other partial merges: pieces keep the stacking run
+    // they came from, so unrelated artwork between touched shapes stays put.
+    let Some(rm) = merge::remerge_for_replace(s, &after, &touching, &parts, None, None) else {
         // Merge declined (too many segments): only stroke the fill itself when it has no lines.
         if outline_ids.is_empty() {
             return stroke_fill(s, fill_el, &stroke);
@@ -965,7 +967,7 @@ pub(crate) fn ink_raw_fill_within(s: &mut Session, id: ElementId, stroke: Stroke
             changed.push(piece);
         }
     }
-    merge::replace(s, &touching, rm.out, false)?;
+    merge::replace(s, &touching, rm.piece_runs, rm.out, None)?;
     s.selection.retain(|l, eid| l != here || !gone.contains(&eid));
     s.selection.extend_on(here, rm.picked);
     Ok(ink_result(&changed, id))

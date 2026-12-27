@@ -11,6 +11,7 @@
   Clicking inside a merge-drawing fill with the **Ink Bottle** (**S**) now updates the lines
   running along its outer outline and holes in place (and adds raw line work for any missing
   part of the outline) instead of stroking the fill element underneath the existing lines.
+  A line that continues past the outline is restyled as a whole, tail included.
 * **Document Settings from the stage menu** (#1023, reported by viktorbob). Right-click an empty
   spot of the stage and choose **Document Settings** (also Modify › Document Settings, Ctrl+J).
 * **Create Classic Tween, Create Shape Tween and Remove Tween act on every selected layer** (#985).
