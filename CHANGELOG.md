@@ -2,12 +2,17 @@
 
 ## Unreleased
 
-* **Import Image Sequence** (#999, backlog P-037). **File › Import › Import Image Sequence…**
-  (`file.import_image_sequence`) takes any one picture of a numbered run, such as a PNG
-  sequence rendered elsewhere, and brings the whole run in as keyframes on a new layer from the
-  playhead, in number order. Gaps in the numbering are counted and reported. One import takes at
-  most 2000 pictures, 1 GB of decoded pictures and the room left on the timeline, and says what
-  it left out.
+* **Import Image Sequence** (#999, backlog P-037). Choosing a numbered picture in **File ›
+  Import › Import to Stage…** or **File › Import › Import Image Sequence…** searches its folder
+  on a background thread and asks whether to **Import entire sequence**, **Import from this
+  image**, **Import only this image**, or **Cancel**, with an **Only import sequentially
+  numbered images** check box (on by default for consecutive +1 numbering; off to include
+  skipped numbers), live counts and first/last file names, and immediate progress and Cancel
+  while searching and reading. `file.import_image_sequence` also accepts `start` (`"first"` or
+  `"picked"`) and `gaps` (default `false`; `true` to import across gaps, counting and reporting
+  missing numbers) with `path`. One import takes at most 2000 pictures, 1 GB of decoded
+  pictures and the room left on the timeline, and says what it left out. Open menus now close
+  before the system file picker opens.
 
 ## 0.4.0 (2026-12-29)
 

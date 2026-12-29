@@ -170,22 +170,37 @@ A numbered run of pictures (`walk0001.png`, `walk0002.png`, …), such as an ani
 in a 3D program, can come in as frames to draw over.
 
 1. Move the playhead to the frame where the sequence should start.
-2. Choose **File › Import › Import Image Sequence…** and pick any one picture of the run.
+2. Choose **File › Import › Import Image Sequence…** (or **File › Import › Import to Stage…**,
+   **Ctrl+R**) and pick any one picture of the run.
+3. AniCraft searches the folder and opens a window showing how many pictures each choice takes,
+   along with the first and last file names:
+   * **Import entire sequence** brings in the whole matching run.
+   * **Import from this image** starts at the picture you picked and takes the rest of the run.
+   * **Import only this image** imports just the single picture you picked.
+   * **Cancel** closes the window without changing the document.
 
-The pictures in the same folder with the same name and extension come with it, in number order
-(2 before 10, with or without leading zeros). Each gets its own keyframe on a new layer named
-after the sequence, at its own size in the middle of the stage, and they are kept in a Library
-folder. If numbers are missing, the pictures that are there are imported one after another and
-AniCraft says how many are missing. PNG, JPEG, BMP, WebP and GIF pictures work (first frame only
-for animated files).
+**Only import sequentially numbered images** is on by default: it takes the consecutive block
+around the picture you picked where each number follows the one before (equal numbers with
+different leading zeros, such as `1` and `01`, stay in the block). Turn it off to include
+pictures across gaps in the numbering (such as `10`, `20`, `30`), where AniCraft counts and
+reports how many numbers are missing. When you use **Import to Stage…** on a numbered picture
+that has no other pictures in its run, AniCraft imports that single picture directly without
+asking.
+
+Each picture gets its own keyframe on a new layer named after the sequence, at its own size in
+the middle of the stage, and they are kept in a Library folder. PNG, JPEG, BMP, WebP and GIF
+pictures work (first frame only for animated files).
 
 One import takes at most 2000 pictures, 1 GB of decoded pictures and the room left on the
-timeline; the rest is left out, and AniCraft says so. **Cancel** in the progress window leaves
-the document as it was, and the whole import is one undo step.
+timeline; the window warns when a choice is larger than what can be taken, and the rest is left
+out. **Cancel** at the question or while searching or reading leaves the document as it was, and
+the whole import is one undo step.
 
-A script or an agent can use `file.import_image_sequence` with `step` (one picture every few
-frames) or `paths` (the pictures themselves). A web browser hands over only the picked file, so
-use the desktop app for this.
+A script or an agent can use `file.import_image_sequence` with `start` (`"first"`, the default,
+or `"picked"`), `gaps` (`false` by default for consecutive numbers, or `true` to import across
+gaps), `step` (one picture every few frames), or `paths` (the pictures themselves; `start` and
+`gaps` are only valid with `path`). A web browser hands over only the picked file, so use the
+desktop app for this.
 
 ## Importing video
 

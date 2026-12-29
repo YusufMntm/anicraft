@@ -75,7 +75,7 @@ fn a_run_picked_from_the_middle_comes_in_natural_order() {
     png(&d, "walk.png", 32);
     png(&d, "walk3x.png", 33);
     let mut s = Session::default();
-    let out = run(&mut s, json!({"path": middle}));
+    let out = run(&mut s, json!({"path": middle, "gaps": true}));
     assert_eq!(widths(&s), [1, 2, 10, 11]);
     assert_eq!(out["missing"], 7, "3 to 9");
     assert!(out["note"].as_str().unwrap().contains('7'), "{out}");
@@ -313,7 +313,7 @@ fn a_folder_too_full_to_list_is_refused_pointing_to_paths() {
     png(&d, "f1.png", 1);
     png(&d, "f2.png", 2);
     let picked = png(&d, "f3.png", 3);
-    assert_eq!(cmds_sequence::run_of(Path::new(&picked), 3, None).unwrap().0.len(), 3);
+    assert_eq!(cmds_sequence::run_of(Path::new(&picked), 3, None).unwrap().files.len(), 3);
     let e = cmds_sequence::run_of(Path::new(&picked), 2, None).unwrap_err().to_string();
     assert!(e.contains("'paths'"), "{e}");
 }
@@ -326,7 +326,7 @@ fn the_folder_is_looked_at_only_by_the_half_that_runs_on_another_thread() {
     // Not there yet: the quick half doesn't ask the disk.
     let late = cmds_sequence::ask(&s, &json!({"path": d.0.join("nowhere").join("h1.png")})).unwrap();
     assert!(cmds_sequence::find(late, None).unwrap_err().to_string().contains("not a file"));
-    let asked = cmds_sequence::ask(&s, &json!({"path": picked})).unwrap();
+    let asked = cmds_sequence::ask(&s, &json!({"path": picked, "gaps": true})).unwrap();
     assert!(asked.files.is_empty());
     assert_eq!(asked.name, "h");
     png(&d, "h3.png", 3);
@@ -336,7 +336,7 @@ fn the_folder_is_looked_at_only_by_the_half_that_runs_on_another_thread() {
     assert!(matches!(cmds_sequence::find(asked.clone(), Some(&job)), Err(EngineError::Cancelled)));
     let found = cmds_sequence::find(asked, None).unwrap();
     assert_eq!((found.files.len(), found.missing), (2, 1));
-    assert_eq!(found, cmds_sequence::request(&s, &json!({"path": picked})).unwrap());
+    assert_eq!(found, cmds_sequence::request(&s, &json!({"path": picked, "gaps": true})).unwrap());
 }
 
 #[test]
@@ -366,4 +366,114 @@ fn in_memory_the_run_is_found_among_the_files_put_there() {
     })
     .join()
     .unwrap();
+}
+
+#[test]
+fn strict_takes_only_the_contiguous_block_around_the_picked_file() {
+    let d = dir("strict-block");
+    for n in [1, 2, 5, 6, 7, 10, 11] {
+        png(&d, &format!("walk{n}.png"), n);
+    }
+    let picked = d.0.join("walk6.png").display().to_string();
+    // Default (strict, from first of block): only 5, 6, 7 with 0 missing.
+    let mut s = Session::default();
+    let out = run(&mut s, json!({"path": picked}));
+    assert_eq!(widths(&s), [5, 6, 7]);
+    assert_eq!((out["missing"].as_u64(), out["note"].is_null()), (Some(0), true), "{out}");
+
+    // start: "picked" (strict): 6, 7 with 0 missing.
+    let mut s = Session::default();
+    let out = run(&mut s, json!({"path": picked, "start": "picked"}));
+    assert_eq!(widths(&s), [6, 7]);
+    assert_eq!((out["missing"].as_u64(), out["note"].is_null()), (Some(0), true), "{out}");
+
+    // gaps: true, start: "first": 1, 2, 5, 6, 7, 10, 11 with missing 4 (3, 4, 8, 9).
+    let mut s = Session::default();
+    let out = run(&mut s, json!({"path": picked, "gaps": true}));
+    assert_eq!(widths(&s), [1, 2, 5, 6, 7, 10, 11]);
+    assert_eq!(out["missing"], 4);
+
+    // gaps: true, start: "picked": 6, 7, 10, 11 with missing 2 (8, 9).
+    let mut s = Session::default();
+    let out = run(&mut s, json!({"path": picked, "start": "picked", "gaps": true}));
+    assert_eq!(widths(&s), [6, 7, 10, 11]);
+    assert_eq!(out["missing"], 2);
+}
+
+#[test]
+fn equal_numbers_with_other_padding_stay_in_the_strict_block() {
+    let d = dir("dup-padding");
+    png(&d, "dup01.png", 10);
+    let picked = png(&d, "dup1.png", 11);
+    png(&d, "dup2.png", 12);
+    png(&d, "dup5.png", 15);
+    let mut s = Session::default();
+    let out = run(&mut s, json!({"path": picked}));
+    assert_eq!(widths(&s), [10, 11, 12]);
+    assert_eq!(out["missing"], 0);
+    // Pure Run::select matches without listing the folder again.
+    let found = cmds_sequence::find_run(Path::new(&picked), None).unwrap();
+    let (strict_all, m0) = found.select(false, true);
+    let (strict_from, m1) = found.select(true, true);
+    let (gapped_all, m2) = found.select(false, false);
+    assert_eq!((strict_all.len(), m0), (3, 0));
+    assert_eq!((strict_from.len(), m1), (2, 0));
+    assert_eq!((gapped_all.len(), m2), (4, 2));
+}
+
+#[test]
+fn strict_with_only_gapped_neighbours_names_gaps_true() {
+    let d = dir("only-gapped");
+    png(&d, "step10.png", 10);
+    let picked = png(&d, "step20.png", 20);
+    png(&d, "step30.png", 30);
+    let mut s = Session::default();
+    let before = snap(&s.doc);
+    let e = s.execute("file.import_image_sequence", &json!({"path": picked})).unwrap_err().to_string();
+    assert!(e.contains("skip") && e.contains("gaps: true"), "{e}");
+    assert_eq!(snap(&s.doc), before);
+    // With gaps: true it imports the whole run in one undo step.
+    let out = run(&mut s, json!({"path": picked, "gaps": true}));
+    assert_eq!(widths(&s), [10, 20, 30]);
+    assert_eq!(out["missing"], 18);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(snap(&s.doc), before, "one undo step");
+}
+
+#[test]
+fn start_and_gaps_are_validated_and_refused_with_paths() {
+    let d = dir("bad-params");
+    let p1 = png(&d, "b1.png", 1);
+    let p2 = png(&d, "b2.png", 2);
+    let mut s = Session::default();
+    for bad in [
+        json!({"paths": [p1, p2], "start": "picked"}),
+        json!({"paths": [p1, p2], "gaps": true}),
+        json!({"paths": [p1, p2], "start": "first", "gaps": false}),
+        json!({"path": p1, "start": "middle"}),
+        json!({"path": p1, "start": 2}),
+        json!({"path": p1, "gaps": "yes"}),
+    ] {
+        let err = s.execute("file.import_image_sequence", &bad).unwrap_err();
+        assert!(matches!(err, EngineError::Param(_)), "{bad}: {err:?}");
+    }
+}
+
+#[test]
+fn resolved_run_matches_request_and_lands_with_final_params() {
+    let d = dir("resolve");
+    for n in [10, 20, 30] {
+        png(&d, &format!("r{n}.png"), n);
+    }
+    let picked = d.0.join("r20.png").display().to_string();
+    let mut s = Session::default();
+    let found = cmds_sequence::find_run(Path::new(&picked), None).unwrap();
+    let params = json!({"path": picked, "start": "picked", "gaps": true});
+    let asked = cmds_sequence::ask(&s, &params).unwrap();
+    let resolved = cmds_sequence::resolve(asked, &found).unwrap();
+    assert_eq!(resolved, cmds_sequence::request(&s, &params).unwrap());
+    s.staged_sequence = Some(cmds_sequence::prepare(&resolved, None).unwrap());
+    let out = run(&mut s, params);
+    assert_eq!(widths(&s), [20, 30]);
+    assert_eq!(out["missing"], 9);
 }
