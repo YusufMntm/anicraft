@@ -755,6 +755,23 @@ fn convert_to_symbol_and_break_apart_preserve_pixels() {
     assert_eq!(commands_png(&s), before);
 }
 
+#[test]
+fn break_apart_of_a_half_faded_outlined_shape_keeps_its_pixels() {
+    let mut s = Session::default();
+    run(&mut s, "draw.rect", json!({"x": 10, "y": 10, "w": 80, "h": 60, "fill": "#ff0000", "stroke": "#0000ff", "stroke_width": 40, "object": true}));
+    run(&mut s, "edit.select_all", json!({}));
+    run(&mut s, "modify.convert_to_symbol", json!({"name": "Thing"}));
+    let opaque = commands_png(&s);
+    run(&mut s, "element.set_alpha", json!({"alpha": 0.5}));
+    let faded = commands_png(&s);
+    assert_ne!(faded, opaque, "the fade must show before break apart");
+    run(&mut s, "modify.break_apart", json!({}));
+    assert_eq!(commands_png(&s), faded, "breaking apart must not change how the faded shape looks");
+    // Again: the drawing object becomes raw fill and stroke pieces, still at the same fade.
+    run(&mut s, "modify.break_apart", json!({}));
+    assert_eq!(commands_png(&s), faded, "breaking the faded shape into raw pieces must not change its look either");
+}
+
 fn commands_png(s: &Session) -> Vec<u8> {
     match anicraft_render::render_frame(&s.doc, s.frame, 0.25) {
         Ok(p) => p.to_rgba8(),
@@ -1324,7 +1341,7 @@ fn crash_recovery_round_trip() {
     run(&mut s1, "draw.rect", json!({"x": 10, "y": 10, "w": 50, "h": 40}));
     assert!(s1.is_dirty());
     let mut saver = Autosaver::start(SessionLock::acquire(&dir).unwrap()).unwrap();
-    saver.write(s1.doc.clone(), s1.path.as_deref());
+    saver.write(s1.doc.clone(), s1.path.as_deref(), s1.original_fingerprint());
     let mut done = false;
     for _ in 0..500 {
         if saver.poll().iter().any(|o| matches!(o, Outcome::Written { .. })) {
@@ -1387,6 +1404,99 @@ fn recovery_never_replaces_a_newer_original() {
     assert!(s2.path.is_none(), "Save asks for a name instead");
     assert!(s2.is_dirty());
     assert_eq!(std::fs::read(&original).unwrap(), b"newer");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A document opened from a file, or saved to one, is not overwritten by its own Save once the
+/// file changed on disk. Save As elsewhere still works, and a file that was deleted is recreated.
+#[test]
+fn save_refuses_a_file_that_changed_on_disk() {
+    let dir = std::env::temp_dir().join(format!("anicraft-save-conflict-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let walk = dir.join("walk.anicraft");
+    let elsewhere = dir.join("copy.anicraft");
+    let at = |p: &std::path::Path| json!({"path": p.display().to_string()});
+
+    // Opened, then another process replaces the file: an ordinary Save is refused and the newer file stays.
+    crate::format::save(&sample::demo(), &walk).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.open", at(&walk));
+    std::fs::write(&walk, "a newer version from elsewhere").unwrap();
+    assert!(s.execute("file.save", &json!({})).is_err(), "Save refuses");
+    assert_eq!(std::fs::read_to_string(&walk).unwrap(), "a newer version from elsewhere");
+    run(&mut s, "file.save_as", at(&elsewhere));
+    assert_eq!(crate::format::load(&elsewhere).unwrap(), sample::demo(), "Save As keeps this version");
+    run(&mut s, "file.save", json!({}));
+    run(&mut s, "file.save", json!({}));
+
+    // Saved by this session: its own saves don't count as changes, and a deleted file is recreated.
+    let mut t = Session::new(sample::demo());
+    run(&mut t, "file.save", json!({"path": walk.display().to_string(), "confirm": true}));
+    run(&mut t, "file.save", json!({}));
+    std::fs::remove_file(&walk).unwrap();
+    run(&mut t, "file.save", json!({}));
+    assert!(walk.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Saving to another spelling of a document's own path (a `.` part, a `..` part, a linked folder)
+/// is checked against the file as well: a file changed on disk is refused, even with confirmation.
+#[test]
+fn save_refuses_a_changed_file_named_another_way() {
+    let dir = std::env::temp_dir().join(format!("anicraft-save-spelling-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let walk = dir.join("walk.anicraft");
+    crate::format::save(&sample::demo(), &walk).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.open", json!({"path": walk.display().to_string()}));
+    std::fs::write(&walk, "a newer version from elsewhere").unwrap();
+
+    let alias = std::env::temp_dir().join(format!("anicraft-save-spelling-alias-{}", std::process::id()));
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(&alias);
+        std::os::unix::fs::symlink(&dir, &alias).unwrap();
+    }
+    let spellings: Vec<std::path::PathBuf> = [dir.join(".").join("walk.anicraft"), dir.join("sub").join("..").join("walk.anicraft")]
+        .into_iter()
+        .chain(cfg!(unix).then(|| alias.join("walk.anicraft")))
+        .collect();
+    for spelling in &spellings {
+        let p = json!({"path": spelling.display().to_string(), "confirm": true});
+        assert!(s.execute("file.save", &p).is_err(), "Save through {} refuses", spelling.display());
+        assert_eq!(std::fs::read_to_string(&walk).unwrap(), "a newer version from elsewhere", "the newer file is intact");
+    }
+    let _ = std::fs::remove_file(&alias);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A copy restored while its original was missing: a file created at that path afterwards is
+/// not replaced by Save, while Save with the path still empty recreates the file.
+#[test]
+fn a_file_created_after_restoring_a_missing_original_is_not_replaced() {
+    let dir = std::env::temp_dir().join(format!("anicraft-crash-absent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let original = dir.join("a.anicraft");
+    let d = dir.display().to_string();
+    let mut s = Session::new(sample::demo());
+    s.path = Some(original.clone());
+    let mut meta = crate::recovery::RecoveryMeta::describe("gone", &s.doc, Some(&original));
+    meta.saved_at = 1;
+    crate::recovery::write(&dir, "gone", &s.doc, &meta).unwrap();
+
+    let mut s2 = Session::default();
+    run(&mut s2, "file.recover", json!({"dir": d, "session": "gone"}));
+    assert_eq!(s2.path.as_deref(), Some(original.as_path()), "a missing original keeps its path");
+    std::fs::write(&original, b"created by someone else").unwrap();
+    assert!(s2.execute("file.save", &json!({})).is_err(), "Save refuses a file created since the restore");
+    assert_eq!(std::fs::read(&original).unwrap(), b"created by someone else", "the created file is intact");
+
+    std::fs::remove_file(&original).unwrap();
+    run(&mut s2, "file.save", json!({}));
+    assert!(original.exists(), "a file still absent is recreated");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3067,6 +3177,90 @@ fn video_export_streams_frames_to_ffmpeg_or_explains_how_to_get_it() {
 }
 
 #[test]
+fn video_encoder_settings_that_cant_encode_are_refused_before_ffmpeg_starts() {
+    let dir = std::env::temp_dir().join(format!("anicraft-video-refuse-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Session::new(sample::demo());
+    // A missing ffmpeg: a refusal that names the setting, not ffmpeg, comes first.
+    let nowhere = dir.join("no-such-ffmpeg").display().to_string();
+    for (name, extra, says) in [
+        ("a.webm", json!({"h264_profile": "high"}), "h264_profile"),
+        ("a.mp4", json!({"crf": 52}), "crf"),
+        ("a.mp4", json!({"crf": 0, "max_bitrate": 800}), "lossless"),
+        ("a.mp4", json!({"h264_profile": "baseline", "pixel_format": "yuv422p"}), "h264_profile"),
+        ("a.mp4", json!({"pixel_format": "rgb24"}), "pixel_format"),
+        ("a.mp4", json!({"keyframe_interval": -1}), "keyframe_interval"),
+    ] {
+        let out = dir.join(name);
+        let mut p = json!({"path": out.display().to_string(), "to": 2, "scale": 0.1, "ffmpeg": nowhere});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let e = s.execute("file.export_video", &p).unwrap_err().to_string();
+        assert!(e.contains(says) && !e.contains("could not be started"), "{extra}: {e}");
+        assert!(!out.exists(), "{extra}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn video_encoder_settings_reach_the_file() {
+    let program = std::env::var("ANICRAFT_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
+    // ffprobe reads the result: beside that ffmpeg, else on the PATH.
+    let beside = std::path::Path::new(&program).with_file_name(if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" });
+    let probe = if beside.is_file() { beside.display().to_string() } else { "ffprobe".to_string() };
+    let runs = |p: &str| std::process::Command::new(p).arg("-version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|st| st.success());
+    if !runs(&program) || !runs(&probe) {
+        eprintln!("no ffmpeg and ffprobe here: encoder settings not checked in a real file");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("anicraft-video-encoding-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Session::new(sample::demo());
+    let ask = |args: &[&str], file: &std::path::Path| -> String {
+        let out = std::process::Command::new(&probe).args(["-v", "error", "-select_streams", "v:0"]).args(args).args(["-of", "csv=p=0"]).arg(file).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    // The frames that are keyframes, from the packets' flags, at the demo's 24 fps.
+    let keyframes = |file: &std::path::Path| -> Vec<u32> {
+        ask(&["-show_entries", "packet=pts_time,flags"], file).lines().filter(|l| l.contains('K')).filter_map(|l| l.split(',').next()?.parse::<f64>().ok()).map(|t| (t * 24.0).round() as u32).collect()
+    };
+    let mut export = |name: &str, extra: Value| -> (std::path::PathBuf, Value) {
+        let out = dir.join(name);
+        let _ = std::fs::remove_file(&out);
+        let mut p = json!({"path": out.display().to_string(), "from": 0, "to": 23, "scale": 0.1, "audio": false});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let v = run(&mut s, "file.export_video", p);
+        (out, v)
+    };
+    for ext in ["mp4", "webm"] {
+        // Left to the encoder, one second gets one keyframe; asked for one every 6 frames, it
+        // gets one at least that often.
+        let (plain, _) = export(&format!("plain.{ext}"), json!({}));
+        let (often, _) = export(&format!("often.{ext}"), json!({"keyframe_interval": 6}));
+        let (k_plain, k_often) = (keyframes(&plain), keyframes(&often));
+        assert!(k_often.len() > k_plain.len(), "{ext}: {k_plain:?} {k_often:?}");
+        assert!(k_often.windows(2).all(|w| w[1] - w[0] <= 6) && 23 - k_often.last().unwrap() < 6, "{ext}: {k_often:?}");
+        // Lower crf: better and bigger.
+        let (fine, _) = export(&format!("fine.{ext}"), json!({"crf": 5}));
+        let (coarse, _) = export(&format!("coarse.{ext}"), json!({"crf": 45}));
+        assert!(std::fs::metadata(&fine).unwrap().len() > std::fs::metadata(&coarse).unwrap().len(), "{ext}");
+        // A bitrate limit holds a fine quality down to it (at 640 × 360, where crf 5 is well over it).
+        let (big, _) = export(&format!("big.{ext}"), json!({"crf": 5, "scale": 0.5}));
+        let (limited, _) = export(&format!("limited.{ext}"), json!({"crf": 5, "scale": 0.5, "max_bitrate": 100}));
+        let (big, limited) = (std::fs::metadata(&big).unwrap().len(), std::fs::metadata(&limited).unwrap().len());
+        assert!(limited < big, "{ext}: {limited} bytes with the limit, {big} without");
+        // All the colour detail, when asked.
+        let (full, _) = export(&format!("full.{ext}"), json!({"pixel_format": "yuv444p"}));
+        assert_eq!(ask(&["-show_entries", "stream=pix_fmt"], &full).trim(), "yuv444p", "{ext}");
+    }
+    // The H.264 profile is the one asked for.
+    let (base, _) = export("baseline.mp4", json!({"h264_profile": "baseline"}));
+    assert!(ask(&["-show_entries", "stream=profile"], &base).contains("Baseline"));
+    let (more, _) = export("high422.mp4", json!({"h264_profile": "high422", "pixel_format": "yuv422p"}));
+    assert!(ask(&["-show_entries", "stream=profile"], &more).contains("4:2:2"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn video_export_failed_or_cancelled_leaves_existing_file_intact() {
     struct Dir(std::path::PathBuf);
     impl Drop for Dir {
@@ -3142,6 +3336,53 @@ fn video_export_failed_or_cancelled_leaves_existing_file_intact() {
     assert_ne!(bytes.as_slice(), sentinel, "a successful export replaces the existing file");
     assert!(bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]), "replaced file should be a WebM container");
     assert!(leftovers().is_empty(), "leftover temp files after success: {:?}", leftovers());
+}
+
+/// A cancel reaches an encoder that has stopped reading its input (the frame write is blocked
+/// on a full pipe) and one that keeps running after its input has ended. Each export must return
+/// `Cancelled` within a bounded time: the test runs it on a thread and gives up on a timeout
+/// rather than hang. The stand-ins use `exec`, so the process killed is the one that stalls.
+#[cfg(unix)]
+#[test]
+fn a_cancel_stops_an_encoder_that_stalls_or_never_exits() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    let dir = std::env::temp_dir().join(format!("anicraft-cancel-encoder-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let stalls = dir.join("stalls.sh");
+    let stuck = dir.join("stuck.sh");
+    // A marker says the stand-in is where the cancel should land: started, or input closed.
+    let started = dir.join("started");
+    let input_closed = dir.join("input-closed");
+    std::fs::write(&stalls, format!("#!/bin/sh\n: > '{}'\nexec sleep 60\n", started.display())).unwrap();
+    std::fs::write(&stuck, format!("#!/bin/sh\ncat > /dev/null\n: > '{}'\nexec sleep 60\n", input_closed.display())).unwrap();
+    for program in [&stalls, &stuck] {
+        std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let cases = [(stalls.clone(), started.clone()), (stuck.clone(), input_closed.clone())];
+    for (i, (program, marker)) in cases.into_iter().enumerate() {
+        let out = dir.join(format!("out{i}.webm"));
+        let control = std::sync::Arc::new(crate::publish::Control::default());
+        let worker_control = control.clone();
+        let params = json!({"path": out.display().to_string(), "ffmpeg": program.display().to_string(), "from": 0, "to": 2, "scale": 0.5, "confirm": true});
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut s = Session::new(sample::demo());
+            s.job = Some(worker_control);
+            let _ = tx.send(s.execute("file.export_video", &params));
+        });
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !marker.exists() {
+            assert!(Instant::now() < deadline, "the stand-in {} never reached its marker", program.display());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        control.cancel();
+        let result = rx.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| panic!("the export did not return after a cancel: {}", program.display()));
+        assert!(matches!(result, Err(EngineError::Cancelled)), "{} gave {result:?}", program.display());
+        assert!(!out.exists(), "a cancelled export writes no file");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// An 8×8 solid red JPEG (made with ffmpeg for this test).

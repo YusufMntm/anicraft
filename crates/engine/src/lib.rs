@@ -75,9 +75,12 @@ pub mod find;
 pub mod format;
 pub mod history;
 mod merge;
+#[cfg(not(target_arch = "wasm32"))]
+mod mp4;
 pub mod multi;
 pub mod onion;
 pub mod recovery;
+pub mod temp_files;
 pub mod render_service;
 pub mod selection;
 pub mod snap;
@@ -136,6 +139,21 @@ pub enum EngineError {
     /// A running publish was cancelled (ADR 0060).
     #[error("cancelled")]
     Cancelled,
+    /// A publish ran, but a format failed or was cancelled. `report` is the whole report the
+    /// publish made (the same JSON it returns when it succeeds), so the caller still has each
+    /// format's files and messages; `message` says what went wrong.
+    #[error("{message}")]
+    PublishFailed { message: String, report: Box<Value> },
+}
+
+impl EngineError {
+    /// The report of a publish that failed, for the caller to show alongside the error.
+    pub fn report(&self) -> Option<&Value> {
+        match self {
+            EngineError::PublishFailed { report, .. } => Some(report),
+            _ => None,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;
@@ -444,6 +462,10 @@ pub struct Session {
     pub state: StateId,
     saved_state: Option<StateId>,
     pub path: Option<PathBuf>,
+    /// The state of the file at `path` as this session last read or wrote it, or `None` when
+    /// that is not known. A save to that path refuses while the file differs (see
+    /// [`format::check_unchanged`]).
+    pub(crate) disk_state: Option<format::DiskState>,
     /// The Animate file (`.fla`, `.xfl` or XFL folder) this untitled document was imported from
     /// (ADR 0009). It names the document until it is saved, but is never written to: `path`
     /// stays `None`, so Save asks for a new `.anicraft` name.
@@ -624,6 +646,7 @@ impl Session {
             state,
             saved_state: Some(state),
             path: None,
+            disk_state: None,
             imported: None,
             style: ToolStyle::default(),
             aids: ViewAids::default(),
@@ -767,6 +790,7 @@ impl Session {
         let rev = self.revision;
         let budget = self.history.budget_bytes;
         let clipboard = std::mem::take(&mut self.clipboard);
+        let frame_clipboard = std::mem::take(&mut self.frame_clipboard);
         let plugins = std::mem::take(&mut self.plugins);
         let recent = std::mem::take(&mut self.recent);
         let brushes = std::mem::take(&mut self.brushes);
@@ -780,11 +804,30 @@ impl Session {
         self.filter_clipboard = filter_clipboard;
         // The clipboard survives New/Open, so artwork can move between documents.
         self.clipboard = clipboard;
+        self.frame_clipboard = frame_clipboard;
         self.plugins = plugins;
         self.style = style;
         self.revision = rev + 1;
         self.path = path;
+        // The new document has no file yet, or its caller sets the fingerprint of the file it
+        // read: never the previous document's.
+        self.disk_state = None;
         self.history.budget_bytes = budget;
+    }
+
+    /// Records that the file at `path` holds `fingerprint`, as the caller read it (see
+    /// [`format::load_fingerprinted`]): a Save to `path` then refuses once the file changes.
+    pub fn set_disk_fingerprint(&mut self, fingerprint: format::Fingerprint) {
+        self.disk_state = Some(format::DiskState::Present(fingerprint));
+    }
+
+    /// The file at `path` as this session last read or wrote it, when it held one: the baseline
+    /// a recovery copy records. `None` when the baseline is unknown or the file was absent.
+    pub fn original_fingerprint(&self) -> Option<format::Fingerprint> {
+        match &self.disk_state {
+            Some(format::DiskState::Present(fingerprint)) => Some(fingerprint.clone()),
+            Some(format::DiskState::Absent) | None => None,
+        }
     }
 
     /// Drops what the session keeps only to draw faster (its display list and the picture of an
@@ -835,6 +878,9 @@ impl Session {
         // An agent's command names files inside its automation roots only (ADR 0124); checked
         // first, so neither the confirmation below nor the command looks at a refused file.
         access::check_params(id, params).map_err(EngineError::State)?;
+        // An export never replaces the document it was made from, confirmed or not; a bad sprite
+        // sheet destination is refused here, before anything asks about it (ADR 0004).
+        confirm::document_guard(self, id, params)?;
         // Irreversible loss (unsaved work, files on disk) needs explicit consent, whoever asks.
         if let Some(c) = self.confirmation(id, params)
             && c.irreversible
@@ -1068,6 +1114,8 @@ impl Session {
             return Ok(result);
         }
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
+        // A saved command's or plug-in's export is held to the same rule as any other (ADR 0004).
+        confirm::document_guard(self, id, params)?;
         if let Some(c) = self.confirmation(id, params)
             && c.irreversible
         {
@@ -1532,6 +1580,9 @@ mod tests;
 mod access_tests;
 
 #[cfg(test)]
+mod destination_tests;
+
+#[cfg(test)]
 mod parenting_tests;
 
 #[cfg(test)]
@@ -1564,6 +1615,10 @@ mod frame_ops_tests;
 mod tests_audio_keys;
 #[cfg(test)]
 mod video_tests;
+// The encoders are left out of the web build (ADR 0149).
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod mp4_tests;
 #[cfg(test)]
 mod hint_tests;
 #[cfg(test)]
