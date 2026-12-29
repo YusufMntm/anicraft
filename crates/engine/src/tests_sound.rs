@@ -430,10 +430,13 @@ fn editing_a_symbol_scopes_playback_sounds_and_frame_to_that_symbol() {
     run(&mut s, "sound.place", json!({"sound": sym_snd, "frame": 2, "sync": "stream", "extend": true}));
     run(&mut s, "symbol.exit", json!({}));
 
-    // On Scene 2: movie scope, origin is Scene 2's start (> 0), voices include scene & placed symbol.
+    // On Scene 2: its own scope, origin is Scene 2's start (> 0), voices are the placed symbol's alone.
     assert!(s.sound_origin() > 0);
     assert!(s.has_sounds_in_scope() && s.has_streams_in_scope());
-    assert!(s.sound_voices(8000).len() >= 2, "movie mix has both Scene 1 and placed Own symbol");
+    // Own is four frames long and loops over Scene 2's nine, so its frame 2 comes round twice.
+    let scene_2_starts = |s: &Session| s.sound_voices(8000).iter().map(|v| v.at).collect::<Vec<_>>();
+    let own_twice = [2, 6].map(|f| anicraft_doc::sound::frame_start(u64::from(s.sound_origin()) + f, 8.0, 8000));
+    assert_eq!(scene_2_starts(&s), own_twice, "the placed Own symbol, not Scene 1's sound");
 
     // Edit Silent in place (from its instance): silent, origin is 0, frame is its own.
     run(&mut s, "timeline.goto", json!({"frame": 0}));
@@ -459,9 +462,9 @@ fn editing_a_symbol_scopes_playback_sounds_and_frame_to_that_symbol() {
     assert_eq!(v[0].at, anicraft_doc::sound::frame_start(2, 8.0, 8000));
     run(&mut s, "symbol.exit", json!({}));
 
-    // Back on Scene 2: restored to movie scope.
+    // Back on Scene 2: restored to the scene's scope.
     assert!(s.sound_origin() > 0);
-    assert!(s.sound_voices(8000).len() >= 2);
+    assert_eq!(scene_2_starts(&s), own_twice);
 }
 
 #[test]

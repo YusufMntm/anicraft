@@ -200,12 +200,12 @@ pub struct Around {
     pub dim: f32,
 }
 
-/// Which timeline stage playback and scrubbing hear (ADR 0020, #762): the whole movie on a
-/// scene, or the edited symbol's (or group's) own timeline from frame 0.
+/// Which timeline stage playback and scrubbing hear (ADR 0020, #762): the scene's own
+/// sounds, or the edited symbol's (or group's) own timeline from frame 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SoundScope {
-    /// The main timeline (scenes in order); frame offsets include `doc.scene_start(scene)`.
-    Movie,
+    /// A scene by its index; frame offsets include `doc.scene_start(scene)`.
+    Scene(usize),
     /// A library symbol opened for editing (in place or from the Library), from its frame 0.
     Symbol(SymbolId),
     /// A group or drawing object opened for editing (identified by its edit stack), from frame 0.
@@ -236,7 +236,7 @@ impl Session {
     /// Which timeline stage playback and scrubbing hear (#762).
     pub fn sound_scope(&self) -> SoundScope {
         if self.editing.is_empty() {
-            return SoundScope::Movie;
+            return SoundScope::Scene(self.scene);
         }
         if let Some(id) = self.editing_symbol() {
             return SoundScope::Symbol(id);
@@ -262,10 +262,11 @@ impl Session {
     }
 
     /// Voices for playback and scrubbing in the current editing scope at `rate` Hz (#762): the
-    /// whole movie on a scene, or only the edited timeline (and symbols nested in it) when
+    /// scene's own sounds on a scene (a later scene must not be heard when the clock runs past this
+    /// one's end), or only the edited timeline (and symbols nested in it) when
     /// editing a symbol or group.
     pub fn sound_voices(&self, rate: u32) -> Vec<anicraft_doc::audio::Voice> {
-        if self.editing.is_empty() { anicraft_doc::sound::voices(&self.doc, rate) } else { anicraft_doc::sound::timeline_voices(&self.doc, self.timeline(), rate) }
+        if self.editing.is_empty() { anicraft_doc::sound::scene_voices(&self.doc, rate, self.scene) } else { anicraft_doc::sound::timeline_voices(&self.doc, self.timeline(), rate) }
     }
 
     /// Whether the current editing scope has any sounds to play (#762).
