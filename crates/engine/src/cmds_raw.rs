@@ -11,7 +11,7 @@ use crate::cmds_draw::MAX_EXTENT;
 use crate::merge::{self, Part, mergeable, reach};
 use crate::params::*;
 use crate::{CommandSpec, CutOrigin, EngineError, Result, Session};
-use anicraft_doc::{DisplayList, Element, ElementId, ElementKind, LayerId, Shape, evaluate_layer_elements};
+use anicraft_doc::{DisplayList, Element, ElementId, ElementKind, LayerId, MaskMode, Shape, evaluate_layer_elements};
 use anicraft_geom::planar::SNAP;
 use anicraft_geom::raw::{self as rawgeom, Cubic};
 use anicraft_geom::walk::cubic_point;
@@ -603,7 +603,7 @@ fn led_by_selection(s: &Session) -> HashSet<LayerId> {
 /// outlines within `radius` of one of `at`. `own` goes first, so it is kept when there is too
 /// much to look at. With `shapes_only` (a dragged selection or point), symbols, groups, text and
 /// whatever else is no shape of its own are no targets. What a mask hides is none either, nor a shape with
-/// neither fill nor line. Leaves out the anchors
+/// neither fill nor line, nor an unfilled line in a coverage mask. Leaves out the anchors
 /// `skip_point(layer, element, cmd)` and the segments
 /// `skip_seg(layer, element, cmd)` says move along.
 fn targets(s: &Session, own: &[LayerId], at: &[Vec2], radius: f32, shapes_only: bool, skip_point: impl Fn(LayerId, ElementId, usize) -> bool, skip_seg: impl Fn(LayerId, ElementId, usize) -> bool) -> Targets {
@@ -631,7 +631,9 @@ fn targets(s: &Session, own: &[LayerId], at: &[Vec2], radius: f32, shapes_only: 
         }
         // A shape with neither fill nor line shows only as an outline (which mask artwork never is).
         let outlined = item.outline.is_some() && item.masks.is_none();
-        if item.fill.is_none() && item.stroke.is_none() && !outlined {
+        // A coverage mask reveals through its fills alone: a line in one shows nothing.
+        let fills_only = item.masks.is_some_and(|c| dl.clip_mode(c) == MaskMode::Coverage);
+        if item.fill.is_none() && (item.stroke.is_none() || fills_only) && !outlined {
             continue;
         }
         let pad = item.stroke.as_ref().map_or(0.0, |st| st.reach() * item.transform.mean_scale());

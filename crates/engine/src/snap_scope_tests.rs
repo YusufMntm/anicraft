@@ -366,6 +366,34 @@ fn what_a_mask_hides_is_no_target_and_the_part_it_shows_is() {
 }
 
 #[test]
+fn an_unfilled_line_in_a_coverage_mask_is_no_target() {
+    // A mask layer whose artwork has a side at x = 100: a line alone reveals nothing in a coverage
+    // mask, but does in an alpha one; a filled shape reveals in both.
+    let scene = |fill: bool, mode: &str| {
+        let (mut s, art, instance) = art();
+        let below = new_layer(&mut s);
+        let mask = new_layer(&mut s);
+        if fill {
+            run(&mut s, "draw.rect", json!({"x": 100, "y": 0, "w": 60, "h": 150, "fill": "#0000ff", "stroke": null, "object": true}));
+        } else {
+            target_line(&mut s, 100.0);
+        }
+        run(&mut s, "layer.set_properties", json!({"layer": mask, "type": "mask", "mask": mode}));
+        run(&mut s, "layer.set_properties", json!({"layer": below, "type": "masked"}));
+        let item = s.display_list().items.iter().find(|i| i.layer == LayerId(mask)).cloned().unwrap();
+        assert!(item.masks.is_some() && item.fill.is_some() == fill && item.stroke.is_some() != fill);
+        run(&mut s, "layer.select", json!({"layer": art.0}));
+        run(&mut s, "edit.deselect", json!({}));
+        (s, instance)
+    };
+    for (fill, mode, want) in [(false, "coverage", false), (false, "alpha", true), (true, "coverage", true)] {
+        let (mut s, instance) = scene(fill, mode);
+        let got = [drag_selection(&mut s, instance), drag_point(&mut scene(fill, mode).0), draw_point(&mut scene(fill, mode).0)];
+        assert_eq!(got, [want; 3], "[selection, point, drawing], filled: {fill}, {mode}");
+    }
+}
+
+#[test]
 fn a_corner_does_not_snap_to_where_it_was_once_its_path_is_cut_at_a_junction() {
     let mut s = Session::default();
     run(&mut s, "draw.rect", json!({"x": 0, "y": 0, "w": 100, "h": 100, "fill": "#ff0000", "stroke": null, "object": false}));
