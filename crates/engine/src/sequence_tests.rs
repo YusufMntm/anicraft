@@ -493,7 +493,7 @@ fn stored_picture_files_are_bounded_across_the_whole_run() {
     assert_eq!(cmds_sequence::prepare(&fits, None).unwrap().bitmaps.len(), 3);
     let mut short = req;
     short.stored_budget = total - 1;
-    let e = cmds_sequence::prepare(&short, None).unwrap_err().to_string();
+    let e = cmds_sequence::prepare(&short, None).map(|_| ()).unwrap_err().to_string();
     assert!(e.contains("in memory") && e.contains("refused"), "{e}");
 }
 
