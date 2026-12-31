@@ -477,3 +477,56 @@ fn resolved_run_matches_request_and_lands_with_final_params() {
     assert_eq!(widths(&s), [20, 30]);
     assert_eq!(out["missing"], 9);
 }
+
+#[test]
+fn stored_picture_files_are_bounded_across_the_whole_run() {
+    let d = dir("stored");
+    for n in 1..=3 {
+        png(&d, &format!("b{n}.png"), n);
+    }
+    let picked = d.0.join("b1.png").display().to_string();
+    let req = cmds_sequence::request(&Session::default(), &json!({"path": picked})).unwrap();
+    let total: u64 = (1..=3).map(|n| std::fs::metadata(d.0.join(format!("b{n}.png"))).unwrap().len()).sum();
+    // The files' bytes together fit exactly; one byte less refuses the run, not just its last picture.
+    let mut fits = req.clone();
+    fits.stored_budget = total;
+    assert_eq!(cmds_sequence::prepare(&fits, None).unwrap().bitmaps.len(), 3);
+    let mut short = req;
+    short.stored_budget = total - 1;
+    let e = cmds_sequence::prepare(&short, None).unwrap_err().to_string();
+    assert!(e.contains("in memory") && e.contains("refused"), "{e}");
+}
+
+#[test]
+fn pictures_read_before_a_scene_is_undone_and_made_again_are_refused() {
+    let d = dir("undo-scene");
+    png(&d, "u1.png", 1);
+    let picked = png(&d, "u2.png", 2);
+    let p = json!({"path": picked});
+    let mut s = Session::default();
+    s.execute("scene.new", &json!({})).unwrap();
+    let ready = read_ahead(&s, &p);
+    // Undo gives back the layer ids, so the next scene's layer can take the id the first one had.
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("scene.new", &json!({})).unwrap();
+    let before = snap(&s.doc);
+    s.staged_sequence = Some(ready);
+    let e = s.execute("file.import_image_sequence", &p).unwrap_err().to_string();
+    assert!(e.contains("another timeline"), "{e}");
+    assert_eq!(snap(&s.doc), before);
+}
+
+#[test]
+fn pictures_read_survive_ordinary_layer_replacement_in_their_scene() {
+    let d = dir("replace");
+    png(&d, "v1.png", 1);
+    let picked = png(&d, "v2.png", 2);
+    let p = json!({"path": picked});
+    let mut s = Session::default();
+    s.staged_sequence = Some(read_ahead(&s, &p));
+    // A new layer is added and the original deleted: still the same scene.
+    let original = s.timeline().layers[0].id.0;
+    s.execute("layer.new", &json!({})).unwrap();
+    s.execute("layer.delete", &json!({"layer": original})).unwrap();
+    assert_eq!(run(&mut s, p)["frames"], 2);
+}

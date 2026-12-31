@@ -20,13 +20,18 @@ const ID: &str = "file.import_image_sequence";
 /// Most folder entries looked at to find a run; a fuller folder is refused.
 const MAX_LISTED: usize = 200_000;
 
+/// Most stored picture files (the bytes kept as they are, not the decoded pixels) one import
+/// holds. A run over this is refused, not cut short: the person would otherwise get a sequence
+/// with a silent gap at the end.
+pub const STORED_BUDGET: u64 = 512 * 1024 * 1024;
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec {
         id: ID,
         label: "Import Image Sequence…",
         menu: "File/Import",
         shortcut: None,
-        params: "{path? (any one picture of a numbered sequence, such as walk0007.png: the files beside it with the same name and extension and other numbers come with it, in number order) or paths? (the pictures themselves, taken in natural number order), start? (with path only: \"first\" for the whole run, the default, or \"picked\" to start at path), gaps? (with path only: false, the default, takes only consecutively numbered pictures around path; true also takes pictures across skipped numbers), step? (one picture every 1–60 document frames; default 1)} → {layer, frames, step, from, width, height, missing, truncated, note}. PNG, JPEG, BMP, WebP or GIF pictures (first frame only) become bitmaps on a new layer from the playhead, one keyframe each, each at its own size in the middle of the stage. With gaps: true, numbers missing from a run are counted (missing), not filled; at most 2000 pictures and 1 GB of decoded pixels are taken, and the rest is left out (truncated)",
+        params: "{path? (any one picture of a numbered sequence, such as walk0007.png: the files beside it with the same name and extension and other numbers come with it, in number order) or paths? (the pictures themselves, taken in natural number order), start? (with path only: \"first\" for the whole run, the default, or \"picked\" to start at path), gaps? (with path only: false, the default, takes only consecutively numbered pictures around path; true also takes pictures across skipped numbers), step? (one picture every 1–60 document frames; default 1)} → {layer, frames, step, from, width, height, missing, truncated, note}. PNG, JPEG, BMP, WebP or GIF pictures (first frame only) become bitmaps on a new layer from the playhead, one keyframe each, each at its own size in the middle of the stage. With gaps: true, numbers missing from a run are counted (missing), not filled; at most 2000 pictures and 1 GB of decoded pixels are taken, and the rest is left out (truncated); a run whose picture files together exceed 512 MB is refused",
         mutates: true,
         run: import_image_sequence,
     }]
@@ -100,20 +105,27 @@ pub struct Request {
     pub missing: u64,
     /// Most decoded pixels taken, in bytes.
     pub budget: u64,
+    /// Most stored picture files kept, in bytes ([`STORED_BUDGET`]).
+    pub stored_budget: u64,
     /// The params, the playhead, the document and the timeline it was asked for: a result
     /// read on another thread goes there or nowhere.
     asked: Value,
     frame: u32,
     origin: u64,
-    /// The layers of the scene it was asked in. Scenes have no id of their own, and their
-    /// index is taken over by another scene when one is deleted; layer ids are the scene's.
-    scene: Vec<LayerId>,
+    /// The identity (`Scene::uid`) of the scene it was asked in.
+    scene: Option<u64>,
     opened: Vec<(Opened, Option<(LayerId, ElementId)>)>,
 }
 
-/// The layers of the open scene's timeline.
-fn scene_layers(s: &Session) -> Vec<LayerId> {
-    s.doc.scenes.get(s.scene).map_or_else(Vec::new, |sc| sc.timeline.layers.iter().map(|l| l.id).collect())
+/// The identity of the open scene.
+fn scene_uid(s: &Session) -> Option<u64> {
+    s.doc.scenes.get(s.scene).map(|sc| sc.uid)
+}
+
+/// Whether the scene `uid` is still the open one, and the only scene with that identity.
+fn still_open(s: &Session, uid: Option<u64>) -> bool {
+    let Some(uid) = uid else { return false };
+    s.doc.scenes.get(s.scene).is_some_and(|sc| sc.uid == uid) && s.doc.scenes.iter().filter(|sc| sc.uid == uid).count() == 1
 }
 
 /// What is open for editing above the scene.
@@ -328,12 +340,14 @@ pub fn ask(s: &Session, p: &Value) -> Result<Request> {
     let first = picked.as_deref().or(files.first().map(PathBuf::as_path)).unwrap_or(Path::new(""));
     let name: String = numbered(first).prefix.trim_end_matches([' ', '_', '-', '.', '(']).trim().chars().take(96).collect();
     let name = if name.is_empty() { "Sequence".into() } else { name };
-    Ok(Request { files, picked, from_picked, gaps, name, step, max_frames: room.min(MAX_EMBED_FRAMES), missing: 0, budget: EMBED_BUDGET, asked: p.clone(), frame: s.frame, origin: s.origin, scene: scene_layers(s), opened: opened(s) })
+    Ok(Request { files, picked, from_picked, gaps, name, step, max_frames: room.min(MAX_EMBED_FRAMES), missing: 0, budget: EMBED_BUDGET, stored_budget: STORED_BUDGET, asked: p.clone(), frame: s.frame, origin: s.origin, scene: scene_uid(s), opened: opened(s) })
 }
 
-/// One picture, checked from its header before it is decoded. `None`: it does not fit in what
-/// is left of the memory budget.
-fn picture(path: &Path, left: u64) -> Result<Option<(Bitmap, u64)>> {
+/// One picture, checked from its header before it is decoded. Returns the bitmap, the decoded
+/// bytes it costs and the stored bytes it keeps. `None`: its decoded pixels do not fit in what
+/// is left of the memory budget. A refusal: its file does not fit in what is left of the stored
+/// budget `stored_left`.
+fn picture(path: &Path, left: u64, stored_left: u64) -> Result<Option<(Bitmap, u64, u64)>> {
     let failed = |why: &dyn std::fmt::Display| EngineError::Format(format!("{}: {why}", path.display()));
     let too_large = || EngineError::Format(format!("{} is too large to import", path.display()));
     if crate::vfs::len(path).map_err(|e| failed(&e))? > MAX_IMPORT_BYTES {
@@ -343,6 +357,14 @@ fn picture(path: &Path, left: u64) -> Result<Option<(Bitmap, u64)>> {
     if bytes.len() as u64 > MAX_IMPORT_BYTES {
         return Err(too_large());
     }
+    let stored = bytes.len() as u64;
+    if stored > stored_left {
+        return Err(EngineError::Format(format!(
+            "{}: the pictures of this import would keep more than {} MB of picture files in memory, so the import is refused: import fewer pictures, or a shorter run",
+            path.display(),
+            STORED_BUDGET >> 20
+        )));
+    }
     let (w, h) = craft_image_codecs::probe_size(&bytes).map_err(|_| failed(&"a damaged or unsupported image"))?;
     let decoded = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4);
     if decoded > left {
@@ -350,7 +372,7 @@ fn picture(path: &Path, left: u64) -> Result<Option<(Bitmap, u64)>> {
     }
     let name: String = path.file_name().map_or_else(|| "image".into(), |n| n.to_string_lossy().chars().take(128).collect());
     let bitmap = Bitmap::from_image_stored(BitmapId(0), name, bytes).map_err(|e| failed(&e))?;
-    Ok(Some((bitmap, decoded)))
+    Ok(Some((bitmap, decoded, stored)))
 }
 
 /// Reads and decodes the pictures. `job` counts them and cancels. The document is not involved.
@@ -361,17 +383,19 @@ pub fn prepare(req: &Request, job: Option<&Control>) -> Result<Prepared> {
     }
     let mut bitmaps = Vec::with_capacity(count);
     let mut left = req.budget;
+    let mut stored_left = req.stored_budget;
     for path in req.files.iter().take(count) {
         if job.is_some_and(Control::cancelled) {
             return Err(EngineError::Cancelled);
         }
-        let Some((bitmap, used)) = picture(path, left)? else {
+        let Some((bitmap, used, stored)) = picture(path, left, stored_left)? else {
             if bitmaps.is_empty() {
                 return Err(EngineError::Format(format!("{} is too large to import", path.display())));
             }
             break;
         };
         left -= used;
+        stored_left -= stored;
         bitmaps.push(bitmap);
         crate::publish::tick(job, 1)?;
     }
@@ -398,7 +422,7 @@ fn import_image_sequence(s: &mut Session, p: &Value) -> Result<Value> {
 fn land(s: &mut Session, req: &Request, p: &Value) -> Result<()> {
     let gone = if s.origin != req.origin {
         Some("another document was opened while the pictures were being read: import them again")
-    } else if !scene_layers(s).iter().any(|id| req.scene.contains(id)) || opened(s) != req.opened {
+    } else if !still_open(s, req.scene) || opened(s) != req.opened {
         Some("another timeline was opened while the pictures were being read: import them again")
     } else if *p != req.asked {
         Some("the pictures that were read are for another import: import them again")

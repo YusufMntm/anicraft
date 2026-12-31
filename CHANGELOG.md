@@ -11,7 +11,9 @@
   while searching and reading. `file.import_image_sequence` also accepts `start` (`"first"` or
   `"picked"`) and `gaps` (default `false`; `true` to import across gaps, counting and reporting
   missing numbers) with `path`. One import takes at most 2000 pictures, 1 GB of decoded
-  pictures and the room left on the timeline, and says what it left out. Open menus now close
+  pictures and the room left on the timeline, and says what it left out; a run whose picture
+  files together exceed 512 MB is refused instead. An import read ahead is applied only to the
+  scene it was asked in, and is refused once that scene is gone or was made again. Open menus now close
   before the system file picker opens.
 
 ## 0.4.1 (2026-12-30)
