@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+* **Import Image Sequence** (#999, backlog P-037). Choosing a numbered picture in **File ›
+  Import › Import to Stage…** or **File › Import › Import Image Sequence…** searches its folder
+  on a background thread and asks whether to **Import entire sequence**, **Import from this
+  image**, **Import only this image**, or **Cancel**, with an **Only import sequentially
+  numbered images** check box (on by default for consecutive +1 numbering; off to include
+  skipped numbers), live counts and first/last file names, and immediate progress and Cancel
+  while searching and reading. `file.import_image_sequence` also accepts `start` (`"first"` or
+  `"picked"`) and `gaps` (default `false`; `true` to import across gaps, counting and reporting
+  missing numbers) with `path`. One import takes at most 2000 pictures, 1 GB of decoded
+  pictures and the room left on the timeline, and says what it left out; a run whose picture
+  files together exceed 512 MB is refused instead. An import read ahead is applied only to the
+  scene it was asked in, and is refused once that scene is gone or was made again. Open menus now close
+  before the system file picker opens.
+* **A session that froze the computer on a Mac with an AMD card starts safer next time** (#1166,
+  mitigation; not yet confirmed on the reported Mac). While AniCraft runs on the Metal window with the
+  stage on the graphics card, a small marker in the `Logs` folder is held. A normal close removes
+  it. If the next start finds a marker that no session holds, the last session did not end cleanly:
+  for the next three starts AniCraft opens OpenGL first and draws the stage on the CPU, says so in
+  the status bar, and leaves Preferences as they are. `ANICRAFT_STAGE_RENDERER=gpu` and
+  `--renderer` / `ANICRAFT_RENDERER` still choose. Screenshot runs and other graphics setups are
+  unchanged. See *The whole computer froze while AniCraft was open* in the guide.
 * **Stroke Join applies to corners drawn with Line, Pen and Pencil** (#589, backlog P-058). Merge
   drawing splits strokes at sharp corners into separate pieces so each side can be selected on its
   own, which used to render each piece with end caps instead of the chosen corner join. Contiguous
@@ -9,6 +30,10 @@
   once per evaluated frame through the shared linear chain builder (bounded per frame by
   `MAX_JOIN_EDGES`), so Miter, Round and Bevel joins show consistently on the stage (CPU and GPU),
   in SVG, Lottie and HTML exports, and in Convert Lines to Fills.
+
+## 0.4.1 (2026-12-30)
+
+* **Linux RPM packages use the installed local ArtCraft repository signing key** (#1159). Installing a release `.rpm` now configures `artcraft.repo` to point `gpgkey` at `/etc/pki/rpm-gpg/RPM-GPG-KEY-artcraft` (matching ArtCraft Launcher) and re-verifies the local key file before publishing the repository or refreshing dnf metadata.
 
 ## 0.4.0 (2026-12-29)
 
