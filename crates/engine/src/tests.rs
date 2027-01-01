@@ -1354,7 +1354,17 @@ fn crash_recovery_round_trip() {
     // While it runs, nobody else is offered its copy.
     let mut s2 = Session::default();
     assert_eq!(run(&mut s2, "file.recovery_list", json!({"dir": d}))["documents"].as_array().unwrap().len(), 0);
+    let crashed = saver.id().to_owned();
     drop(saver); // the crash: no clean finish, the OS drops the lock
+
+    // A child forked by a parallel test can hold the lock until exec. Wait only for that
+    // lock, then ask the command for the recovery list once.
+    for _ in 0..3000 {
+        if !crate::recovery::is_live(&dir, &crashed) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 
     // Session 2 (the next start) finds it.
     let list = run(&mut s2, "file.recovery_list", json!({"dir": d}));
