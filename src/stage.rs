@@ -1700,11 +1700,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let mut gradient_budget = GradientMeshBudget::default();
         let dl = app.s.display_list();
         let mut occluders = Occluders::of(&dl, &to_px, canvas, gap);
+        // Built from this frame's list, so a Join change or an undo shows at once (ADR 0150).
+        let joins = SelectionJoins::of(&dl, |i| app.s.selection.contains(i.layer, i.element));
 
         for (index, item) in dl.items.iter().enumerate().filter(|(_, i)|
             app.s.selection.contains(i.layer, i.element)
                 && raw.contains(&(i.layer, i.element))
         ) {
+            let Some(shown) = joins.shown(index, item) else { continue };
+            let item: &anicraft_engine::doc::DisplayItem = &shown;
             // Each item needs its own spans so its colours aren't
             // accidentally shared with other selected shapes.
             let (mut fills, mut strokes) = (
@@ -2784,6 +2788,53 @@ fn gradient_strip(
         }
     } else {
         gradient_quad(mesh, corners, colours, gap);
+    }
+}
+
+/// The corner joins a selection outlines, as the stage draws them (ADR 0150). A join whose pieces
+/// are all selected draws its joined outline once, at its first piece, in place of that piece's
+/// own outline; the other pieces are covered by it. A join with an unselected piece keeps each
+/// selected piece's own outline, so nothing unselected is stippled.
+#[derive(Default)]
+struct SelectionJoins {
+    /// The joined outline, by the index of the piece it is drawn at.
+    at: std::collections::HashMap<usize, std::sync::Arc<anicraft_engine::geom::Path>>,
+    /// Pieces whose outline a joined outline already covers.
+    covered: std::collections::HashSet<usize>,
+}
+
+impl SelectionJoins {
+    /// Every join of `dl` whose pieces all satisfy `selected`. Linear in the pieces joined.
+    fn of(dl: &anicraft_engine::doc::DisplayList, selected: impl Fn(&anicraft_engine::doc::DisplayItem) -> bool) -> Self {
+        let mut joins = Self::default();
+        for join in &dl.stroke_joins {
+            if !join.replaces.iter().all(|&i| dl.items.get(i).is_some_and(&selected)) {
+                continue;
+            }
+            joins.at.insert(join.at, join.path.clone());
+            joins.covered.extend(join.replaces.iter().copied().filter(|&i| i != join.at));
+        }
+        joins
+    }
+
+    /// The item the overlay outlines for piece `index`: a copy carrying the joined outline where
+    /// it opens a join, the item itself otherwise, or `None` where a join already covers it.
+    fn shown<'a>(
+        &self,
+        index: usize,
+        item: &'a anicraft_engine::doc::DisplayItem,
+    ) -> Option<std::borrow::Cow<'a, anicraft_engine::doc::DisplayItem>> {
+        if self.covered.contains(&index) {
+            return None;
+        }
+        Some(match self.at.get(&index) {
+            Some(path) => {
+                let mut joined = item.clone();
+                joined.path = path.clone();
+                std::borrow::Cow::Owned(joined)
+            }
+            None => std::borrow::Cow::Borrowed(item),
+        })
     }
 }
 
@@ -7852,5 +7903,96 @@ fn stage_colour(app: &App) -> anicraft_engine::doc::Rgba {
     match app.s.paint_preview {
         Some(anicraft_engine::paint_preview::PaintPreview::Stage(c)) => c,
         _ => app.s.doc.stage.background,
+    }
+}
+
+#[cfg(test)]
+mod join_selection_tests {
+    use super::*;
+    use anicraft_engine::Session;
+    use anicraft_engine::doc::ElementId;
+    use anicraft_engine::geom::Polyline;
+    use serde_json::json;
+
+    /// An L of two butt-ended raw lines (20 wide) meeting at (200, 100), drawn with `join` and
+    /// `style`. Returns the two element ids.
+    fn corner(s: &mut Session, join: &str, style: &str) -> (u64, u64) {
+        let mut ids = Vec::new();
+        for (x0, y0, x1, y1) in [(100.0, 100.0, 200.0, 100.0), (200.0, 100.0, 200.0, 200.0)] {
+            let v = s
+                .execute("draw.line", &json!({"x0": x0, "y0": y0, "x1": x1, "y1": y1, "stroke_width": 20, "stroke": "#000000", "cap": "none", "join": join, "style": style, "object": false}))
+                .unwrap();
+            ids.push(v["element"].as_u64().unwrap());
+        }
+        (ids[0], ids[1])
+    }
+
+    /// Whether any polyline encloses `p` (even-odd crossings).
+    fn covers(outlines: &[Polyline], p: Vec2) -> bool {
+        outlines.iter().any(|pl| {
+            let edges = pl.points.iter().zip(pl.points.iter().cycle().skip(1));
+            edges.filter(|(a, b)| (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y)).count() % 2 == 1
+        })
+    }
+
+    /// Whether the selection overlay's outlines, for the session's selected pieces, cover `p`.
+    fn overlay_covers(s: &Session, p: Vec2) -> bool {
+        let dl = s.display_list();
+        let joins = SelectionJoins::of(&dl, |i| s.selection.contains(i.layer, i.element));
+        let outlines: Vec<_> = dl
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| s.selection.contains(i.layer, i.element))
+            .filter_map(|(index, item)| joins.shown(index, item))
+            .filter_map(|shown| selected_stroke_outline(&shown, &Affine::IDENTITY, GAP))
+            .collect();
+        outlines.iter().any(|o| covers(&o.flatten(&Affine::IDENTITY, 0.5), p))
+    }
+
+    /// Inside the square corner a miter or round join makes, outside a bevel's cut, and outside
+    /// both butt ends of the two raw lines.
+    const OUTER_CORNER: Vec2 = Vec2 { x: 206.0, y: 94.0 };
+
+    #[test]
+    fn a_selected_corner_shows_its_join_not_a_cap() {
+        for (join, covered) in [("miter", true), ("round", true), ("bevel", false)] {
+            let mut s = Session::default();
+            let (a, b) = corner(&mut s, join, "solid");
+            let layer = s.layer;
+            s.selection.set_on(layer, [ElementId(a), ElementId(b)]);
+            assert_eq!(overlay_covers(&s, OUTER_CORNER), covered, "{join} corner on the selection overlay");
+        }
+    }
+
+    #[test]
+    fn a_join_change_shows_while_selected_and_undo_brings_the_old_one_back() {
+        let mut s = Session::default();
+        let (a, b) = corner(&mut s, "miter", "solid");
+        let layer = s.layer;
+        s.selection.set_on(layer, [ElementId(a), ElementId(b)]);
+        assert!(overlay_covers(&s, OUTER_CORNER), "miter covers the corner");
+        s.execute("stroke.set_style", &json!({"join": "bevel"})).unwrap();
+        assert!(!overlay_covers(&s, OUTER_CORNER), "a bevel cuts the corner at once, still selected");
+        s.undo().unwrap();
+        assert!(overlay_covers(&s, OUTER_CORNER), "undo restores the miter corner");
+    }
+
+    #[test]
+    fn dashed_strokes_keep_their_caps_on_the_selection_overlay() {
+        let mut s = Session::default();
+        let (a, b) = corner(&mut s, "miter", "dashed");
+        let layer = s.layer;
+        s.selection.set_on(layer, [ElementId(a), ElementId(b)]);
+        assert!(!overlay_covers(&s, OUTER_CORNER), "a dashed corner does not join, on the overlay either");
+    }
+
+    #[test]
+    fn a_session_without_strokes_has_no_joins_to_show() {
+        let s = Session::default();
+        let dl = s.display_list();
+        let joins = SelectionJoins::of(&dl, |_| true);
+        assert!(joins.at.is_empty() && joins.covered.is_empty());
+        assert!(dl.items.iter().enumerate().all(|(i, item)| joins.shown(i, item).is_some()));
     }
 }

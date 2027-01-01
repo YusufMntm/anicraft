@@ -12,6 +12,13 @@
 //! through the single linear, grid-bounded builder in [`anicraft_geom::morph`], capped at
 //! [`MAX_JOIN_EDGES`] edges per frame. Renderers, SVG, Lottie, HTML export and Convert Lines to
 //! Fills share this same core.
+//!
+//! **Drawing key.** A stroke joins only pieces of its own drawing: a run of merged raw shapes in
+//! one layer, with no other element between them ([`DisplayItem::joins`]). The endpoint grid that
+//! decides whether a corner is a two-way meeting is built from that drawing's pieces alone, so an
+//! endpoint of another drawing (same layer, same point) neither caps nor blocks the corner, and two
+//! drawings never join. A junction of three pieces of the *same* drawing still stays unjoined (see
+//! ADR 0150 for this and the other bounded exclusions).
 
 use crate::{Cap, ColorTransform, DisplayItem, DisplayList, Element, ElementId, ElementKind, Join, LayerId, Stroke};
 use anicraft_geom::morph::{EndpointGrid, chain_pieces_with_grid};
@@ -357,9 +364,11 @@ fn plan_stroke_joins<S: Eq + Hash + Copy>(records: &[Option<StrokeRecord<'_, S>>
     (joins, total_work)
 }
 
-type DisplayScope = (LayerId, Option<u32>, Option<u32>, Option<u32>, [u32; 6]);
+/// Where a display item's endpoints are compared: its layer, clip, mask, fade group and space,
+/// and the drawing it belongs to (the running count of [`DisplayItem::joins`] chains on the list).
+type DisplayScope = (LayerId, Option<u32>, Option<u32>, Option<u32>, [u32; 6], u32);
 
-fn display_record(it: &DisplayItem) -> Option<StrokeRecord<'_, DisplayScope>> {
+fn display_record(it: &DisplayItem, drawing: u32) -> Option<StrokeRecord<'_, DisplayScope>> {
     if !it.merge
         || it.fill.is_some()
         || it.outline.is_some()
@@ -394,7 +403,7 @@ fn display_record(it: &DisplayItem) -> Option<StrokeRecord<'_, DisplayScope>> {
         None
     };
     Some(StrokeRecord {
-        scope: (it.layer, it.clip, it.masks, it.group, affine_bits(&it.space)),
+        scope: (it.layer, it.clip, it.masks, it.group, affine_bits(&it.space), drawing),
         path: &it.path,
         transform: local_xf,
         joinable,
@@ -410,7 +419,18 @@ pub fn record_display_joins(dl: &mut DisplayList) {
 
 /// [`record_display_joins`] with an explicit edge cap, returning the counted chaining work.
 pub fn record_display_joins_with_cap(dl: &mut DisplayList, max_edges: usize) -> usize {
-    let records: Vec<Option<StrokeRecord<'_, DisplayScope>>> = dl.items.iter().map(display_record).collect();
+    // A new drawing starts wherever an item does not follow the one before it in its drawing.
+    let mut drawing = 0u32;
+    let records: Vec<Option<StrokeRecord<'_, DisplayScope>>> = dl
+        .items
+        .iter()
+        .map(|it| {
+            if !it.joins {
+                drawing = drawing.wrapping_add(1);
+            }
+            display_record(it, drawing)
+        })
+        .collect();
     let (mut joins, work) = plan_stroke_joins(&records, max_edges);
     for j in &mut joins {
         let Some(first) = dl.items.get(j.at) else { continue };

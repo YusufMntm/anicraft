@@ -1539,6 +1539,25 @@ fn raw_stroke_join_keeps_a_groups_lines_apart_from_the_layers() {
 }
 
 #[test]
+fn raw_stroke_join_keys_blockers_by_drawing() {
+    // Drawing A: two lines meeting at (50, 0). Another drawing's line starts at that same point
+    // on the same layer, after an object (a non-merged shape ends a drawing): it must not cap A's
+    // corner, and the two drawings never join each other.
+    let mut d = Document::default();
+    push(layer0(&mut d), 0, raw_line_el(1, Vec2::new(0.0, 0.0), Vec2::new(50.0, 0.0), Rgba::BLACK, 8.0));
+    push(layer0(&mut d), 0, raw_line_el(2, Vec2::new(50.0, 0.0), Vec2::new(50.0, 50.0), Rgba::BLACK, 8.0));
+    let mut object = raw_line_el(3, Vec2::new(200.0, 200.0), Vec2::new(300.0, 200.0), Rgba::BLACK, 8.0);
+    if let ElementKind::Shape(s) = &mut object.kind {
+        s.merge = false;
+    }
+    push(layer0(&mut d), 0, object);
+    push(layer0(&mut d), 0, raw_line_el(4, Vec2::new(50.0, 0.0), Vec2::new(100.0, 0.0), Rgba::BLACK, 8.0));
+    let dl = evaluate(&d, 0);
+    assert_eq!(dl.stroke_joins.len(), 1, "drawing A's corner joins past another drawing's endpoint");
+    assert_eq!(dl.stroke_joins[0].replaces, vec![0, 1], "only A's two lines join");
+}
+
+#[test]
 fn raw_stroke_join_leaves_a_corner_unjoined_when_its_blockers_are_too_big_to_index() {
     // Two lines meeting at a corner, and a raw stroke of another colour in the same drawing made
     // of many short dashes far away: with a small edge cap the dashes cost more grid steps than
