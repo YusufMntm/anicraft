@@ -42,6 +42,13 @@ pub trait Output {
     fn now(&self) -> f64;
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Preview {
+    Library,
+    Envelope,
+    Movie,
+}
+
 pub struct SoundOut {
     shared: Arc<Mutex<Shared>>,
     failed: Arc<AtomicBool>,
@@ -55,8 +62,8 @@ pub struct SoundOut {
     volume: f32,
     /// The document state, frame rate and editing scope the player's voices were laid out for.
     laid_out: Option<(StateId, u32, SoundScope)>,
-    /// A library preview or Test Movie is loaded instead of the movie's sounds.
-    previewing: bool,
+    /// Which preview owns the current voices. None for the timeline.
+    preview: Option<Preview>,
     /// The last problem said, so the same one isn't said again on every retry.
     said: Option<String>,
     /// Why there is no sound, to show once (taken by the caller).
@@ -86,7 +93,7 @@ impl SoundOut {
             rate: 48_000,
             volume: 1.0,
             laid_out: None,
-            previewing: false,
+            preview: None,
             said: None,
             error: None,
         }
@@ -175,11 +182,11 @@ impl SoundOut {
     /// since (edits are heard at once, even mid-playback).
     pub fn sync(&mut self, s: &Session) {
         let key = (s.state, s.doc.stage.fps.to_bits(), s.sound_scope());
-        if self.laid_out == Some(key) && !self.previewing {
+        if self.laid_out == Some(key) && self.preview.is_none() {
             return;
         }
         let voices = Arc::new(s.sound_voices(self.rate));
-        self.previewing = false;
+        self.preview = None;
         self.laid_out = Some(key);
         self.with_player(|p| p.set_voices(voices));
     }
@@ -226,16 +233,26 @@ impl SoundOut {
     /// Plays a library sound on its own (the Library's preview button).
     pub fn preview(&mut self, pcm: Arc<Pcm>) {
         let end = Voice::play_frames(&pcm, self.rate);
-        self.preview_voice(Voice::new(pcm, VoiceKind::Event, 0, end));
+        self.start_preview(Voice::new(pcm, VoiceKind::Event, 0, end), Preview::Library);
     }
 
-    /// Plays one voice on its own from its start (a library sound, or a keyframe's sound with
-    /// its effect from the envelope editor).
+    /// Changing the selected asset must not interrupt another editor's playback.
+    pub fn stop_library_preview(&mut self) {
+        if self.preview == Some(Preview::Library) {
+            self.stop();
+        }
+    }
+
+    /// Plays the keyframe's sound with the effect from the envelope editor.
     pub fn preview_voice(&mut self, voice: Voice) {
+        self.start_preview(voice, Preview::Envelope);
+    }
+
+    fn start_preview(&mut self, voice: Voice, owner: Preview) {
         if !self.ready() {
             return;
         }
-        self.previewing = true;
+        self.preview = Some(owner);
         self.with_player(|p| {
             p.set_voices(Arc::new(vec![voice]));
             p.play(0);
@@ -254,7 +271,7 @@ impl SoundOut {
         if !self.ready() {
             return false;
         }
-        self.previewing = true;
+        self.preview = Some(Preview::Movie);
         self.with_player(|p| {
             p.set_voices(voices);
             p.play(from);
@@ -264,14 +281,14 @@ impl SoundOut {
 
     /// New voices for Test Movie, carrying on from where it plays.
     pub fn set_movie(&mut self, voices: Arc<Vec<Voice>>) {
-        if self.previewing {
+        if self.preview.is_some() {
             self.with_player(|p| p.set_voices(voices));
         }
     }
 
     /// The output frame Test Movie's sound is heard at while it plays.
     pub fn movie_position(&self) -> Option<u64> {
-        if !self.previewing || !self.is_playing() {
+        if self.preview.is_none() || !self.is_playing() {
             return None;
         }
         self.heard()
@@ -285,7 +302,7 @@ impl SoundOut {
     /// Silences timeline playback or scrubbing when switching timelines, without cutting a
     /// Library preview or Test Movie.
     pub fn stop_timeline(&mut self) {
-        if !self.previewing {
+        if self.preview.is_none() {
             self.stop();
         }
     }
@@ -311,7 +328,7 @@ impl SoundOut {
     /// The movie frame being heard while the sound plays (`None` when it doesn't: the
     /// playhead then runs on the wall clock).
     pub fn frame(&self, fps: f32) -> Option<u32> {
-        if self.previewing || !self.is_playing() {
+        if self.preview.is_some() || !self.is_playing() {
             return None;
         }
         Some(frame_at(self.heard()?, fps, self.rate))
@@ -591,6 +608,23 @@ pub(crate) mod tests {
         let buf = fake2.pull(2048, 0);
         assert!((buf[2 * 1000] - 0.25).abs() < 1e-3, "plays the layout for the new rate");
         assert_eq!(out.frame(24.0), Some(12));
+    }
+
+    #[test]
+    fn leaving_a_library_sound_only_stops_its_own_preview() {
+        let fake = Fake::new(48_000);
+        let mut out = SoundOut::with_output(Box::new(fake.clone()));
+        let pcm = Arc::new(Pcm::new(48_000, 1, vec![0.25; 48_000]).unwrap());
+        out.preview(pcm.clone());
+        assert!(fake.pull(1024, 0).iter().any(|v| *v != 0.0));
+        out.stop_library_preview();
+        fake.pull(1024, 0);
+        assert!(!out.is_sounding());
+
+        out.preview_voice(Voice::new(pcm, VoiceKind::Event, 0, 48_000));
+        out.stop_library_preview();
+        assert!(out.is_playing());
+        assert!(fake.pull(1024, 0).iter().any(|v| *v != 0.0));
     }
 
     #[test]
