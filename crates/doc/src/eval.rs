@@ -880,17 +880,29 @@ pub fn graphic_start(layer: &Layer, frame: u32, kf_start: u32, id: ElementId, sy
         return kf_start;
     }
     let Some(mut i) = layer.keyframe_index_at(frame) else { return kf_start };
-    let key = |k: &crate::Keyframe| {
-        k.elements.iter().find(|e| e.id == id).and_then(|e| match e.kind {
-            ElementKind::Symbol { symbol: s, loop_mode, first_frame, .. } if s == symbol => Some((loop_mode, first_frame)),
+    // A pose keyframe lists the members in the order of the one before it, so a member is looked
+    // for where the last key had it: each key of the walk below costs one comparison, and only a
+    // reordered list is searched. (Evaluated for every member on every frame.)
+    let key = |k: &crate::Keyframe, at: usize| {
+        let at = if k.elements.get(at).is_some_and(|e| e.id == id) { at } else { k.elements.iter().position(|e| e.id == id)? };
+        match k.elements.get(at)?.kind {
+            ElementKind::Symbol { symbol: s, loop_mode, first_frame, .. } if s == symbol => Some((at, (loop_mode, first_frame))),
             _ => None,
-        })
+        }
     };
-    let Some(want) = layer.keyframes.get(i).and_then(|k| key(k)) else { return kf_start };
+    let Some((mut at, want)) = layer.keyframes.get(i).and_then(|k| key(k, 0)) else { return kf_start };
+    // A single frame shows the same picture wherever its run began.
+    if want.0 == LoopMode::SingleFrame {
+        return kf_start;
+    }
     let mut start = layer.keyframes.get(i).map_or(kf_start, |k| k.start);
     while let Some(prev) = i.checked_sub(1).and_then(|p| layer.keyframes.get(p)) {
-        if prev.end() != start || key(prev) != Some(want) {
+        if prev.end() != start {
             break;
+        }
+        match key(prev, at) {
+            Some((found, had)) if had == want => at = found,
+            _ => break,
         }
         start = prev.start;
         i -= 1;
