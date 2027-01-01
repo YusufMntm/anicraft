@@ -7,6 +7,7 @@
 //! blocks, playhead, selection). Corners follow the role of a shape, not one global value:
 //! structure is square, controls are softened slightly, floating surfaces are rounder.
 
+use crate::interface::EditorUi as _;
 use egui::{Color32, CornerRadius, Shadow, Stroke, Visuals};
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -780,6 +781,7 @@ pub fn apply_user_theme(ctx: &egui::Context, base: Palette, tokens: Tokens) {
 }
 
 fn restyle(ctx: &egui::Context, t: Tokens) {
+    crate::interface::palette(ctx, t);
     let mut v = if t.dark { Visuals::dark() } else { Visuals::light() };
     v.panel_fill = t.panel;
     v.window_fill = t.panel_alt;
@@ -788,7 +790,14 @@ fn restyle(ctx: &egui::Context, t: Tokens) {
     v.faint_bg_color = t.panel_alt;
     v.override_text_color = Some(t.text);
     v.selection.bg_fill = t.accent_dim;
-    v.selection.stroke = Stroke::new(2.0, t.accent);
+    // Selected text (and, on Windows, IME preedit composition text) is drawn in
+    // `selection.stroke.color` over `selection.bg_fill`, and a focused `TextEdit` uses the same
+    // stroke for its outline (#765): `t.text` meets >= 4.5:1 on both `t.accent_dim` and `t.field`
+    // in every built-in and user palette.
+    v.selection.stroke = Stroke::new(2.0, t.text);
+    v.text_cursor.stroke = Stroke::new(2.0, t.text);
+    v.ime_composition.active_underline_stroke = Stroke::new(2.0, t.text);
+    v.ime_composition.inactive_underline_stroke = Stroke::new(1.0, t.text_dim);
     v.hyperlink_color = t.accent_text;
     v.window_stroke = Stroke::new(1.0, t.border);
     v.window_shadow = depth(10, 28, t.window_shadow);
@@ -905,6 +914,12 @@ pub fn stage_text_run_font(size: f32) -> egui::FontId {
 pub fn stage_text_colour(c: anicraft_engine::doc::Rgba) -> Color32 {
     let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     Color32::from_rgba_unmultiplied(b(c.r), b(c.g), b(c.b), b(c.a.max(0.25)))
+}
+
+/// Black or white, whichever reads better on `paper`: the caret and IME underline of text typed
+/// on the stage, which sit on the stage's colour rather than the theme's field (#765).
+pub fn stage_ink(paper: Color32) -> Color32 {
+    if contrast(Color32::BLACK, paper) >= contrast(Color32::WHITE, paper) { Color32::BLACK } else { Color32::WHITE }
 }
 
 /// The typefaces embedded at build time (Inter, JetBrains Mono), for text on the stage.
@@ -1069,10 +1084,12 @@ pub fn color(t: Type) -> Color32 {
 
 /// A menu title with its access key underlined (ADR 0064), as Windows and Linux show it while
 /// Alt is held or the menu bar has the keyboard. `at`: the character (not byte) to underline.
-pub fn access_key_label(s: &str, at: Option<usize>) -> egui::text::LayoutJob {
+pub fn access_key_label(s: &str, at: Option<usize>, show: bool) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     let plain = egui::TextFormat { font_id: font(Type::Body), color: Color32::PLACEHOLDER, ..Default::default() };
-    let marked = egui::TextFormat { underline: Stroke::new(1.0, T.text), ..plain.clone() };
+    // append coalesces equal runs. An empty stroke with the marker's ink
+    // preserves the same glyph boundaries even when nothing is underlined.
+    let marked = egui::TextFormat { underline: Stroke::new(if show { 1.0 } else { 0.0 }, T.text), ..plain.clone() };
     let cut = |n: usize| s.char_indices().nth(n).map_or(s.len(), |(b, _)| b);
     match at {
         Some(i) if i < s.chars().count() => {
@@ -1084,6 +1101,29 @@ pub fn access_key_label(s: &str, at: Option<usize>) -> egui::text::LayoutJob {
         _ => job.append(s, 0.0, plain),
     }
     job
+}
+
+#[test]
+fn menu_indicators_preserve_translated_title_geometry() {
+    let ctx = egui::Context::default();
+    crate::interface::install(&ctx);
+    apply(&ctx);
+    let mut frame = ctx.run_ui(Default::default(), |ui| {
+        let title = "[Vîéŵ ~~]";
+        let normal = access_key_label(title, Some(1), false);
+        let marked = access_key_label(title, Some(1), true);
+        assert_eq!(normal.sections.len(), 3);
+        assert_eq!(marked.sections.len(), 3);
+        assert!(normal.sections.iter().all(|run| run.format.underline.width == 0.0));
+        assert_eq!(marked.sections[1].byte_range, normal.sections[1].byte_range);
+        assert_eq!(marked.sections[1].format.underline.width, 1.0);
+        ui.fonts_mut(|fonts| {
+            let plain = fonts.layout_job(normal);
+            let underlined = fonts.layout_job(marked);
+            assert_eq!(plain.size(), underlined.size());
+        });
+    });
+    frame.textures_delta.clear();
 }
 
 /// Text in a role: font, size, colour (and weight for titles and headings).
@@ -1108,11 +1148,12 @@ fn with_control_edges<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R
 }
 
 pub fn checkbox(ui: &mut egui::Ui, on: &mut bool, label: impl Into<egui::WidgetText>) -> egui::Response {
-    with_control_edges(ui, |ui| ui.checkbox(on, label))
+    with_control_edges(ui, |ui| ui.check(on, label))
 }
 
-pub fn radio_value<V: PartialEq>(ui: &mut egui::Ui, current: &mut V, value: V, label: impl Into<egui::WidgetText>) -> egui::Response {
-    with_control_edges(ui, |ui| ui.radio_value(current, value, label))
+/// Draw the radio outline in the palette colour for selection controls.
+pub fn radio<V: craft::behavior::Value>(ui: &mut egui::Ui, radio: craft::ui::choice::Radio<V>) -> egui::Response {
+    with_control_edges(ui, |ui| crate::interface::radio(ui, radio))
 }
 
 /// The narrowest a field or list shrinks to in a narrow panel (ADR 0087).
@@ -1142,7 +1183,7 @@ pub fn form_row<R>(ui: &mut egui::Ui, label_w: f32, label: &str, add: impl FnOnc
     let gap = ui.spacing().item_spacing.x;
     let need: Option<f32> = ui.data(|d| d.get_temp(id));
     if need.is_some_and(|n| label_w + gap + n > avail + 0.5) {
-        ui.add(egui::Label::new(text(Type::Label, label)).wrap());
+        crate::interface::caption(ui, (text(Type::Label, label)).into(), egui::TextWrapMode::Wrap);
         return ui.horizontal_wrapped(add).inner;
     }
     let (r, used) = ui
@@ -1150,7 +1191,7 @@ pub fn form_row<R>(ui: &mut egui::Ui, label_w: f32, label: &str, add: impl FnOnc
             ui.allocate_ui_with_layout(egui::vec2(label_w, TARGET), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.set_min_size(egui::vec2(label_w, TARGET));
                 ui.set_max_width(label_w);
-                ui.add(egui::Label::new(text(Type::Label, label)).wrap());
+                crate::interface::caption(ui, (text(Type::Label, label)).into(), egui::TextWrapMode::Wrap);
             });
             let start = ui.cursor().left();
             let r = add(ui);
@@ -1169,10 +1210,26 @@ pub fn form_row<R>(ui: &mut egui::Ui, label_w: f32, label: &str, add: impl FnOnc
 /// A note that belongs to the controls above it (an explanation, a preview): aligned with the
 /// control column, wrapping within it, never back at the label column.
 pub fn form_note(ui: &mut egui::Ui, label_w: f32, note: impl Into<egui::WidgetText>) {
+    note_row(ui, label_w, |ui| {
+        crate::interface::caption(ui, note.into(), egui::TextWrapMode::Wrap);
+    });
+}
+
+pub fn selectable_note(ui: &mut egui::Ui, label_w: f32, role: Type, value: impl AsRef<str>, tone: crate::interface::TextTone) {
+    note_row(ui, label_w, |ui| {
+        crate::interface::selectable_caption(ui, role, value, tone, egui::TextWrapMode::Wrap);
+    });
+}
+
+fn note_row(ui: &mut egui::Ui, label_w: f32, draw: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal(|ui| {
+        // A horizontal row reserves the interaction height when painted.
+        // Reserve it in the group's sizing pass too, even for a one-line
+        // caption, or the last radio and its description can be clipped.
+        ui.set_min_height(ui.spacing().interact_size.y);
         // A row puts one item spacing between its label column and the controls.
         ui.add_space(label_w + ui.spacing().item_spacing.x);
-        ui.add(egui::Label::new(note).wrap());
+        draw(ui);
     });
 }
 
@@ -1313,17 +1370,12 @@ pub fn heat(w: f32) -> Color32 {
     Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
 }
 
-/// Gives a text field the keyboard with all of `text` selected, so typing replaces what a
-/// dialog offers (a name to change, a default name) and the arrow keys still edit it
-/// (#196, #322).
-pub fn focus_selected(ui: &egui::Ui, field: &egui::Response, text: &str) {
-    field.request_focus();
-    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), field.id) {
-        let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()));
-        state.cursor.set_char_range(Some(all));
-        state.store(ui.ctx(), field.id);
-    }
-}
+/// The fixed backgrounds of a frame's picture (#984), the same in every palette because artwork
+/// is judged against them: light, dark, and the checkerboard's two middle greys (black and white
+/// artwork both show on either).
+pub const THUMB_LIGHT: Color32 = Color32::from_rgb(0xf4, 0xf4, 0xf4);
+pub const THUMB_DARK: Color32 = Color32::from_rgb(0x20, 0x20, 0x20);
+pub const THUMB_CHECKER: [Color32; 2] = [Color32::from_rgb(0x9c, 0x9c, 0x9c), Color32::from_rgb(0x6c, 0x6c, 0x6c)];
 
 /// Construct an RGB colour derived from artwork rather than a UI theme token.
 /// UI control colours must still come from T.

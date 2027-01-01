@@ -121,7 +121,9 @@ portable copy, `data/themes` beside the app). To check a file without opening An
     trail by a frame.
 * **Renderer**: **Graphics card (GPU)**, the default, or **CPU (reference)**. The picture is the
   same either way. The note below says which graphics card is drawing, or why the CPU took over.
-  Exports always use the CPU renderer.
+  Exports always use the CPU renderer. After a session froze on a Mac with an AMD graphics card,
+  the next few starts draw the stage on the CPU whatever this says, and this choice stays as it
+  is; see [The whole computer froze while AniCraft was open](troubleshooting-and-faq.md#the-whole-computer-froze-while-anicraft-was-open).
 
 Both settings are also in **View › Stage Rendering**, so you can switch without opening
 Preferences.
@@ -353,9 +355,10 @@ command line and assistant tools described in [Working headless](working-headles
 behave the same everywhere. Error messages, import reports and the text of confirmations are
 still in English for now.
 
-Today AniCraft's interface is in English only. Translations come from the Craft family's shared
-translation catalogues, which don't have an AniCraft catalogue yet; Preferences says so when your
-build has no other languages. If you would like to translate AniCraft, open an issue on
+Release builds include Slovak (Slovenčina) and Brazilian Portuguese (Português (Brasil))
+alongside English, from the Craft family's shared translation catalogues. A build made without
+those catalogues has English only, and Preferences says so when your build has no other
+languages. If you would like to translate AniCraft into another language, open an issue on
 [GitHub](https://github.com/storytold/AniCraft/issues).
 
 To start in a language for one run, without saving it, use `anicraft --lang <code>` (for example

@@ -70,6 +70,38 @@ Stage › Window graphics**. The log (`anicraft.log`, in the `Logs` folder of th
 [settings folder](#where-settings-live)) says what the driver reported; please attach it to a
 bug report.
 
+## The whole computer froze while AniCraft was open
+
+On a Mac with an AMD Radeon graphics card, the window's default graphics way (Metal) with the
+stage on the graphics card has been reported to freeze the whole computer: video in other apps
+stops on its current picture, other apps stop responding, and there is no crash report. A
+freeze like that ends the AniCraft session without a normal close, so AniCraft leaves a marker
+for the next start:
+
+* **The marker** is a small file in the `Logs` folder, held while AniCraft runs on a Metal window
+  with the stage on the graphics card. A normal close removes it. If the computer froze, or
+  AniCraft was force-quit or the power went off, it is still there at the next start.
+* **The next starts are safe.** AniCraft opens its window with **OpenGL** first and draws the
+  stage on the **CPU**, for the next three starts (this one included). The status bar says the
+  stage is on the CPU. Your choice in **Preferences › Stage** is not changed, so after those
+  starts the graphics card gets its chance again. If the freeze comes back, the same happens
+  again.
+* **The start-up log** (`anicraft.log`) says why: a line begins *a session on … did not end
+  cleanly*.
+
+To choose otherwise:
+
+* `ANICRAFT_STAGE_RENDERER=gpu` draws the stage on the graphics card in those starts too.
+* `--renderer` (or `ANICRAFT_RENDERER`) asks for a window way, which is tried first as usual.
+  It does not change the stage: that stays on the CPU in those starts unless
+  `ANICRAFT_STAGE_RENDERER=gpu` is set.
+* **CPU (reference)** in **Preferences › Stage** keeps the stage on the CPU for good.
+
+This is a safeguard, not a fix. It has not been confirmed on the affected Mac. It is only
+armed while the stage is on the graphics card, so a freeze with the stage on the CPU is not
+covered. If your computer freezes again, please attach `anicraft.log` and say which graphics
+card and macOS version you have to a bug report.
+
 ## Fonts look different or are missing
 
 * **The interface font.** AniCraft's builds normally include the Inter and JetBrains Mono
@@ -101,19 +133,47 @@ built without sound playback; use a release build.
 
 ## Video export doesn't work
 
-**File › Export › Export Video…** hands the frames to ffmpeg, which you install yourself (AniCraft
-doesn't bundle a video encoder). Install ffmpeg so it is on your `PATH`, or set the environment
-variable `ANICRAFT_FFMPEG` to the full path of the `ffmpeg` program. The web version can't run
-ffmpeg at all: export an animated GIF, animated PNG or WebP, a PNG sequence or an HTML page
-instead. See [Exporting and publishing](exporting-and-publish.md).
+**File › Export › Export Video…** makes MP4 itself. It uses ffmpeg, which you install yourself,
+for WebM, for some encoder settings, and for an MP4 larger or faster than its own encoder takes
+(such as 4K at 240 frames a second at the automatic quality). A frame of more than 16,777,216
+pixels (8K, for one) can't be exported at all, with or without ffmpeg. If it asks you to lower
+the scale, turn on **Video** in Publish Settings, set a smaller **Scale** there and choose
+**Publish**: Export Video always uses 100 %.
+For a message about ffmpeg, install it so it is on your `PATH`, or set the environment variable
+`ANICRAFT_FFMPEG` to the full path of the `ffmpeg` program. The steps for each system are in
+[Setting up ffmpeg](exporting-and-publish.md#setting-up-ffmpeg). Find the cause that matches your
+message:
+
+* **"could not be started"** (or "command not found"): ffmpeg isn't installed, or AniCraft can't
+  see it. A terminal opened before you installed it keeps the old path, so open a new one. On
+  macOS, an app opened from the Dock or Finder often can't see Homebrew's ffmpeg: set
+  `ANICRAFT_FFMPEG` to its full path, as the tutorial shows.
+* **An unknown encoder, such as `Unknown encoder 'libvpx-vp9'`**: this ffmpeg lacks an encoder
+  the video needs. WebM needs `libvpx-vp9`, plus `libopus` if your animation has sound; an
+  MP4 made with ffmpeg needs `libx264`, plus `aac` if your animation has sound. Check with
+  `ffmpeg -encoders` (or the configured executable's full path, followed by `-encoders`), export
+  an MP4 at a size and with settings AniCraft can make itself, or install a build that includes the missing one.
+* **macOS says the downloaded ffmpeg can't be opened**: it was blocked by Gatekeeper because it
+  came from the internet. Only allow it if you downloaded that exact build from a source you
+  trust: verify where it came from first, then allow it in **System Settings › Privacy &
+  Security** (**Open Anyway**). If you are not sure of its source, don't approve it — install
+  ffmpeg with Homebrew instead, as the tutorial shows.
+* **The Flatpak says ffmpeg isn't found** even though it is installed: using ffmpeg from the
+  Flatpak build is still being verified. Its sandbox may prevent it from running an ffmpeg
+  installed on your computer, and no ffmpeg binary is included inside the Flatpak itself, so do
+  not rely on WebM export from it yet: export MP4 to Documents, Pictures
+  or Videos, at a size and with settings that need no ffmpeg, or use the `.deb`, `.rpm`, AppImage or `.tar.gz` build.
+* **The web version** can't export video yet. Export an animated GIF, animated PNG or WebP, a PNG
+  sequence or an HTML page instead.
 
 ## Importing a video doesn't work
 
 **File › Import › Import Video…** reads video with ffmpeg, which you install yourself (AniCraft
 has no video decoder of its own). If the window says ffmpeg could not be started, install ffmpeg
 so it is on your `PATH`, or set the environment variable `ANICRAFT_FFMPEG` to the full path of
-the `ffmpeg` program, then import again. If it says the file has no video ffmpeg can read, the
-file is damaged or in a format your ffmpeg wasn't built with.
+the `ffmpeg` program, then import again. The steps for each system are in
+[Setting up ffmpeg](exporting-and-publish.md#setting-up-ffmpeg). If it says the file has no video
+ffmpeg can read, the file is damaged or in a format your ffmpeg wasn't built with.
 
 A reference layer that shows only an outline has lost its file: open **Layer Properties** and
 choose **Relink…**. See [Importing video](images-and-sound.md#importing-video).
@@ -247,7 +307,7 @@ original.
 ### Can it export SWF?
 
 No. AniCraft doesn't export SWF, and browsers no longer play it anyway. For the web, use **File › Export › Export HTML Canvas…**, which plays your movie, buttons and
-scripts in any browser. AniCraft also exports video (with ffmpeg), animated GIF, animated PNG and
+scripts in any browser. AniCraft also exports video (MP4, or WebM with ffmpeg), animated GIF, animated PNG and
 WebP, Lottie, sprite sheets, SVG and PNG frames and sequences, and audio as WAV.
 
 ### Does ActionScript work?
@@ -274,8 +334,8 @@ paste it into another. See [Document tabs](workspace.md#document-tabs).
 
 ### Is the interface available in my language?
 
-Not yet. The interface is ready for translation, but it is in English only today. See
-[Interface languages](preferences-shortcuts-accessibility.md).
+Release builds include Slovak and Brazilian Portuguese alongside English; other languages are
+not included yet. See [Interface languages](preferences-shortcuts-accessibility.md).
 
 ### Can an AI assistant use AniCraft?
 

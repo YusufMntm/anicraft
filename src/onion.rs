@@ -7,6 +7,7 @@
 //! copy, cut and paste, each on every keyframe the selection is on. Inside a symbol open in place
 //! both work on the symbol's own timeline.
 
+use crate::interface::EditorUi as _;
 use crate::a11y::Named;
 use crate::app::{App, Drag};
 use crate::prefs::{ONION_REACH_MAX, OnionPrefs};
@@ -118,63 +119,63 @@ pub fn menu(app: &mut App, ui: &mut egui::Ui) {
     let o = app.onion;
     let key = app.keymap.primary("view.onion").unwrap_or("").to_string();
     let mut ghosts = o.ghosts;
-    if ui.checkbox(&mut ghosts, a11y_key(tr!("Onion Skin"), &key)).changed() {
+    if ui.check(&mut ghosts, a11y_key(tr!("Onion Skin"), &key)).changed() {
         toggle_ghosts(app);
     }
     ui.horizontal(|ui| {
         for n in PRESETS {
-            if ui.button(tr!("Onion {n}", n = n)).on_hover_text(trn!("{n} frame before and after the playhead", "{n} frames before and after the playhead", n as usize)).clicked() {
+            if ui.action(tr!("Onion {n}", n = n)).on_hover_text(trn!("{n} frame before and after the playhead", "{n} frames before and after the playhead", n as usize)).clicked() {
                 change(app, &ctx, |o, _| {
                     o.preset(n);
                     o.ghosts = true;
                 });
             }
         }
-        if ui.button(tr!("Onion All")).on_hover_text(tr!("Every frame of the timeline")).clicked() {
+        if ui.action(tr!("Onion All")).on_hover_text(tr!("Every frame of the timeline")).clicked() {
             change(app, &ctx, |o, _| {
                 o.all();
                 o.ghosts = true;
             });
         }
     });
-    ui.separator();
+    ui.rule();
     let mut multi = o.edit_multiple;
-    if ui.checkbox(&mut multi, tr!("Edit Multiple Frames")).on_hover_text(tr!("Show the keyframes between the markers at full strength, and select and move their artwork together")).changed() {
+    if ui.check(&mut multi, tr!("Edit Multiple Frames")).on_hover_text(tr!("Show the keyframes between the markers at full strength, and select and move their artwork together")).changed() {
         toggle_edit_multiple(app);
     }
     let mut outlines = o.outlines;
-    if ui.checkbox(&mut outlines, tr!("Outlines")).on_hover_text(tr!("Draw onion frames as outlines only")).changed() {
+    if ui.check(&mut outlines, tr!("Outlines")).on_hover_text(tr!("Draw onion frames as outlines only")).changed() {
         change(app, &ctx, |o, _| o.outlines = outlines);
     }
     let mut keys = o.keyframes_only;
-    if ui.checkbox(&mut keys, tr!("Keyframes Only")).on_hover_text(tr!("Onion-skin only the frames where a keyframe starts")).changed() {
+    if ui.check(&mut keys, tr!("Keyframes Only")).on_hover_text(tr!("Onion-skin only the frames where a keyframe starts")).changed() {
         change(app, &ctx, |o, _| o.keyframes_only = keys);
     }
-    ui.separator();
-    ui.label(text(Type::Caption, tr!("Markers")));
+    ui.rule();
+    ui.caption(text(Type::Caption, tr!("Markers")));
     let mut always = app.prefs.onion.always_markers;
-    if ui.checkbox(&mut always, tr!("Always Show Markers")).on_hover_text(tr!("Show the markers on the frame ruler even when onion skin is off")).changed() {
+    if ui.check(&mut always, tr!("Always Show Markers")).on_hover_text(tr!("Show the markers on the frame ruler even when onion skin is off")).changed() {
         change(app, &ctx, |_, p| p.always_markers = always);
     }
     let mut anchored = o.anchored();
-    if ui.checkbox(&mut anchored, tr!("Anchor Markers")).on_hover_text(tr!("Keep the markers on their frames instead of moving them with the playhead")).changed() {
+    if ui.check(&mut anchored, tr!("Anchor Markers")).on_hover_text(tr!("Keep the markers on their frames instead of moving them with the playhead")).changed() {
         let (f, n) = (app.s.frame, app.s.frame_count());
         change(app, &ctx, |o, _| o.set_anchored(anchored, f, n));
     }
-    ui.separator();
-    ui.label(text(Type::Caption, tr!("Colour")));
+    ui.rule();
+    ui.caption(text(Type::Caption, tr!("Colour")));
     let mut tint = o.tint;
-    if ui.checkbox(&mut tint, tr!("Tint")).on_hover_text(tr!("Tint frames before the playhead and after it in their colours; off, they keep their own colours")).changed() {
+    if ui.check(&mut tint, tr!("Tint")).on_hover_text(tr!("Tint frames before the playhead and after it in their colours; off, they keep their own colours")).changed() {
         change(app, &ctx, |o, _| o.tint = tint);
     }
     let mut fade = o.fade;
-    if ui.checkbox(&mut fade, tr!("Fade by Distance")).on_hover_text(tr!("Frames farther from the playhead are fainter")).changed() {
+    if ui.check(&mut fade, tr!("Fade by Distance")).on_hover_text(tr!("Frames farther from the playhead are fainter")).changed() {
         change(app, &ctx, |o, _| o.fade = fade);
     }
     ui.horizontal(|ui| {
         for past in [true, false] {
             let name = if past { tr!("Before colour") } else { tr!("After colour") };
-            ui.label(text(Type::Body, if past { tr!("Before") } else { tr!("After") }));
+            ui.caption(text(Type::Body, if past { tr!("Before") } else { tr!("After") }));
             let [r0, g0, b0, _] = to_color32(if past { o.past } else { o.future }).to_srgba_unmultiplied();
             let mut px = [r0, g0, b0];
             let r = crate::colour::button(ui, &mut px).named(name).on_hover_text(if past { tr!("Colour of the frames before the playhead") } else { tr!("Colour of the frames after the playhead") });
@@ -193,7 +194,7 @@ pub fn menu(app: &mut App, ui: &mut egui::Ui) {
             }
         }
         let custom = app.prefs.onion.past.is_some() || app.prefs.onion.future.is_some();
-        if ui.add_enabled(custom, egui::Button::new(tr!("Reset"))).on_hover_text(tr!("Back to the theme's colours")).clicked() {
+        if ui.add_enabled(custom, crate::interface::Action::new(tr!("Reset"))).on_hover_text(tr!("Back to the theme's colours")).clicked() {
             change(app, &ctx, |o, p| {
                 p.past = None;
                 p.future = None;
@@ -227,7 +228,10 @@ pub fn buttons(app: &mut App, ui: &mut egui::Ui) {
     if std::mem::take(&mut app.onion_ui.open_menu) {
         egui::Popup::open_id(ui.ctx(), egui::Id::unique(MENU_ID));
     }
-    let shown = egui::Popup::menu(&resp).id(egui::Id::unique(MENU_ID)).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+    let shown = egui::Popup::menu(&resp)
+        .id(egui::Id::unique(MENU_ID))
+        .close_behavior(crate::interface::popup_close_behavior(ui.ctx(), egui::PopupCloseBehavior::CloseOnClickOutside))
+        .show(|ui| {
         ui.set_min_width(230.0);
         menu(app, ui);
     });
@@ -409,6 +413,12 @@ pub fn transform_by(app: &mut App, delta: &anicraft_engine::geom::Affine) -> boo
     run_on(app, "frames.transform", json!({"a": a, "b": b, "c": c, "d": d, "e": e, "f": f, "merge": false}), true).is_some()
 }
 
+/// The note a multi-frame edit adds when items on keyframes outside the markers were left alone.
+fn outside_note(v: &serde_json::Value) -> String {
+    let n = v["outside"].as_u64().unwrap_or(0) as usize;
+    if n == 0 { String::new() } else { format!(" {}", trn!("{n} item on a keyframe outside the markers was left alone.", "{n} items on keyframes outside the markers were left alone.", n)) }
+}
+
 /// The Edit menu, the Align panel and their shortcuts with Edit Multiple Frames on: they act on
 /// the selection on every keyframe. True when handled here.
 pub fn invoke(app: &mut App, id: &str) -> bool {
@@ -425,20 +435,20 @@ pub fn invoke(app: &mut App, id: &str) -> bool {
         "edit.delete" if has_sel => {
             if let Some(v) = run_on(app, "frames.delete", json!({}), true) {
                 let n = v["deleted"].as_u64().unwrap_or(0) as usize;
-                app.status_ok(trn!("Deleted {n} element on the frames between the markers. {undo} to undo.", "Deleted {n} elements on the frames between the markers. {undo} to undo.", n, undo = undo));
+                app.status_ok(format!("{}{}", trn!("Deleted {n} element on the frames between the markers. {undo} to undo.", "Deleted {n} elements on the frames between the markers. {undo} to undo.", n, undo = undo), outside_note(&v)));
             }
         }
         "edit.copy" if has_sel => {
             if let Some(v) = run_on(app, "frames.copy", json!({}), true) {
                 let n = v["copied"].as_u64().unwrap_or(0) as usize;
                 let key = crate::platform::shortcut_label(app.keymap.primary("edit.paste_in_place").unwrap_or("Ctrl+Shift+V"));
-                app.status_ok(trn!("Copied {n} element. Paste in Place ({key}) puts it back on its keyframe.", "Copied {n} elements. Paste in Place ({key}) puts each back on its keyframe.", n, key = key));
+                app.status_ok(format!("{}{}", trn!("Copied {n} element. Paste in Place ({key}) puts it back on its keyframe.", "Copied {n} elements. Paste in Place ({key}) puts each back on its keyframe.", n, key = key), outside_note(&v)));
             }
         }
         "edit.cut" if has_sel => {
             if let Some(v) = run_on(app, "frames.cut", json!({}), true) {
                 let n = v["cut"].as_u64().unwrap_or(0) as usize;
-                app.status_ok(trn!("Cut {n} element from the frames between the markers. {undo} to undo.", "Cut {n} elements from the frames between the markers. {undo} to undo.", n, undo = undo));
+                app.status_ok(format!("{}{}", trn!("Cut {n} element from the frames between the markers. {undo} to undo.", "Cut {n} elements from the frames between the markers. {undo} to undo.", n, undo = undo), outside_note(&v)));
             }
         }
         // Paste in Place: onto the keyframes between the markers.
@@ -479,17 +489,31 @@ pub fn invoke(app: &mut App, id: &str) -> bool {
 }
 
 /// Takes what a command selected at the playhead as the multi-frame selection (each element on
-/// its layer's keyframe there), and lets go of the playhead's selection.
-fn adopt_selection(app: &mut App) {
+/// the keyframe that owns it), and lets go of the playhead's selection. When none of it is
+/// editable here, the playhead's selection stays.
+pub fn adopt_selection(app: &mut App) {
     let frame = app.s.frame;
-    let picked: Vec<FrameItem> = app.s.selected_elements().iter().filter_map(|(l, e)| app.s.timeline().layer(*l).and_then(|x| x.keyframe_at(frame)).map(|k| FrameItem { layer: *l, frame: k.start, element: e.id })).collect();
+    // Each item with the keyframe that owns it (a tween's end-only outline is the end keyframe's),
+    // on the layers Edit Multiple Frames edits.
+    let picked: Vec<FrameItem> = app
+        .s
+        .selected_elements()
+        .iter()
+        .filter_map(|(l, e)| anicraft_engine::onion::owning_keyframe(app.s.timeline(), *l, frame, e.id).map(|k| FrameItem { layer: *l, frame: k, element: e.id }))
+        .collect();
+    // Nothing Edit Multiple Frames can edit (an armature, say, or a blank frame): the playhead keeps
+    // its selection, and the multi-frame selection from before is let go, so Delete cannot reach it.
+    if picked.is_empty() {
+        app.onion_ui.sel.clear();
+        return;
+    }
     app.s.selection.clear();
     app.onion_ui.sel = picked;
 }
 
 /// Lets go of the playhead's selection (healing any provisional cut) so Edit Multiple Frames
 /// never shows or edits two selections at once.
-fn clear_stage_selection(app: &mut App) {
+pub fn clear_stage_selection(app: &mut App) {
     if !app.s.selection.is_empty() {
         app.run("edit.deselect", json!({}));
     }
@@ -516,21 +540,27 @@ pub fn context_menu(app: &mut App, ui: &mut egui::Ui) {
         crate::menus::cmd_item(app, ui, id);
     }
     if selected {
-        ui.separator();
-        ui.menu_button(tr!("Transform"), |ui| {
+        ui.rule();
+        // Craft submenu rows on egui's menu stack, matching the selection menu's Transform and Align (stage.rs) for
+        // hover, arrow-key navigation and close-on-pick behaviour.
+        ui.submenu(tr!("Transform"), |ui| {
             for id in ["modify.rotate_cw", "modify.rotate_ccw", "modify.flip_h", "modify.flip_v"] {
                 crate::menus::cmd_item(app, ui, id);
             }
         });
-        ui.menu_button(tr!("Align"), |ui| {
+        ui.submenu(tr!("Align"), |ui| {
             for id in ["align.left", "align.hcenter", "align.right", "align.top", "align.vcenter", "align.bottom"] {
                 crate::menus::cmd_item(app, ui, id);
             }
         });
     }
-    ui.separator();
+    ui.rule();
     for id in ["edit.undo", "edit.redo"] {
         crate::menus::cmd_item(app, ui, id);
+    }
+    if !selected {
+        ui.rule();
+        crate::menus::cmd_item(app, ui, "doc.set_stage");
     }
 }
 
@@ -794,6 +824,24 @@ mod tests {
         // Without Edit Multiple Frames the menu is decided as usual.
         toggle_edit_multiple(&mut a);
         assert_eq!(enabled(&a, "edit.delete"), None);
+    }
+
+    /// A frame click where nothing Edit Multiple Frames can edit is selected lets go of the
+    /// multi-frame selection it replaces, so Delete cannot take the artwork selected before it.
+    #[test]
+    fn a_blank_frame_click_lets_go_of_the_earlier_selection_so_delete_leaves_it_alone() {
+        let mut a = app();
+        a.open_panel(Some("editmultiple"));
+        assert!(!a.onion_ui.sel.is_empty(), "the ball is selected");
+        let before = ball_counts(&a);
+        let blank = a.s.timeline().frame_count() + 3;
+        let layer = a.s.layer;
+        a.run("timeline.goto", json!({"frame": blank}));
+        a.frame_sel = Some(crate::timeline::FrameSel::cell(layer, blank));
+        crate::timeline::select_frame_art(&mut a);
+        assert!(a.onion_ui.sel.is_empty(), "the earlier multi-frame selection survived a click on a blank frame");
+        invoke(&mut a, "edit.delete");
+        assert_eq!(ball_counts(&a), before, "Delete changed artwork that was not selected");
     }
 
     #[test]

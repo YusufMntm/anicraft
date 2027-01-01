@@ -1,5 +1,6 @@
 //! Timeline panel: transport, layer list and a virtualised frame grid.
 
+use crate::interface::EditorUi as _;
 use crate::app::App;
 use crate::icons::{self, Icon};
 use crate::menus;
@@ -175,6 +176,15 @@ impl FrameSel {
         let ids = self.layers(layers);
         layers.iter().filter(|l| ids.contains(&l.id)).any(|l| l.keyframes.iter().any(|k| k.start >= f0 && k.start <= f1))
     }
+    /// Whether any selected layer has a tweened keyframe overlapping the selected frames.
+    pub fn has_tweens(&self, layers: &[Arc<Layer>]) -> bool {
+        let (f0, f1) = self.frames();
+        let ids = self.layers(layers);
+        layers
+            .iter()
+            .filter(|l| ids.contains(&l.id) && l.kind != LayerKind::Folder)
+            .any(|l| l.keyframes.iter().any(|k| k.start <= f1 && k.end() > f0 && (k.tween.is_some() || k.motion.is_some())))
+    }
 }
 
 /// In-progress pointer gesture on the frame grid.
@@ -317,6 +327,39 @@ pub fn pick_layers(app: &mut App, params: serde_json::Value) {
     }
 }
 
+/// Selects the artwork at the playhead on the layers of the frame selection, and nothing else
+/// (#1025): once per click or drag, when it ends.
+pub fn select_frame_art(app: &mut App) {
+    let Some(sel) = app.frame_sel else { return };
+    // Points picked with Subselection go too, or Delete would take them and not the artwork.
+    app.points.clear();
+    app.raw_anchors.clear();
+    app.raw_ends.clear();
+    app.motion_anchors.clear();
+    // A bone, width point or pin picked with a tool would take Delete ahead of the artwork.
+    app.width_sel = None;
+    app.warp_pin = None;
+    app.bone_sel = None;
+    let editing = crate::onion::editing(app);
+    // A live marquee cut is healed first: adopting its pieces would otherwise drop them at the next command.
+    if editing {
+        crate::onion::clear_stage_selection(app);
+    }
+    let ids: Vec<u64> = sel.layers(&app.s.timeline().layers).iter().map(|l| l.0).collect();
+    if app.run("edit.select_all", json!({"layers": ids})).is_some() {
+        if editing {
+            // Edit Multiple Frames has a selection of its own.
+            crate::onion::adopt_selection(app);
+        }
+        // Say what the frame selection took, so the status line (and a screen reader) names the
+        // artwork now selected — or that a blank frame left nothing selected. With Edit Multiple
+        // Frames on, its selection counts; when adoption kept the playhead's selection instead
+        // (an armature layer, say), that one does.
+        let n = if editing && !app.onion_ui.sel.is_empty() { app.onion_ui.sel.len() } else { app.s.selection.len() };
+        app.status_ok(if n == 0 { tr!("No artwork selected").to_string() } else { trn!("{n} element selected", "{n} elements selected", n) });
+    }
+}
+
 /// Range params for the frame commands when frames are selected: `{layers, frame, count}`.
 pub fn range_params(app: &App) -> Option<serde_json::Value> {
     let sel = app.frame_sel?;
@@ -406,7 +449,7 @@ pub fn has_frame_ops(app: &App, tweens: bool) -> bool {
 }
 
 /// Frame commands that act on the frame selection.
-pub const RANGE_COMMANDS: [&str; 7] = ["timeline.insert_frame", "timeline.remove_frame", "timeline.insert_keyframe", "timeline.insert_blank_keyframe", "timeline.clear_keyframe", "timeline.copy_frames", "timeline.cut_frames"];
+pub const RANGE_COMMANDS: [&str; 10] = ["timeline.insert_frame", "timeline.remove_frame", "timeline.insert_keyframe", "timeline.insert_blank_keyframe", "timeline.clear_keyframe", "timeline.copy_frames", "timeline.cut_frames", "timeline.create_tween", "timeline.create_shape_tween", "timeline.remove_tween"];
 
 /// Params for Paste Frames: the selection's top layer and first frame.
 pub fn paste_params(app: &App) -> Option<serde_json::Value> {
@@ -505,18 +548,63 @@ fn volume(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-/// The header's volume slider, in points: short, as the header is full.
-const VOLUME_W: f32 = 56.0;
+/// The header's volume slider, in points: short, as the header is full (with the interface
+/// fonts of a release build, 56 left it 6 pt too wide at the default window size).
+const VOLUME_W: f32 = 44.0;
 
 /// The timeline header's tools, beside the dock's tabs (ADR 0075): transport, readouts, frame
 /// and tween buttons, `width` wide at most. What doesn't fit scrolls sideways (Shift+wheel) in
 /// a small window or at a large interface scale, instead of being cut off.
 pub fn header_tools(app: &mut App, ui: &mut egui::Ui, width: f32) {
     crate::theme::toolbar_scroll_bars(ui);
-    let out = egui::ScrollArea::horizontal().id_salt("tl_header").max_width(width.max(40.0)).show(ui, |ui| ui.horizontal(|ui| header(app, ui)));
+    let out = egui::ScrollArea::horizontal().id_salt("tl_header").max_width(width.max(40.0)).show(ui, |ui| ui.horizontal(|ui| {
+        if app.stagger.is_some() { ui.disable(); }
+        header(app, ui);
+    }));
     #[cfg(test)]
     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("test_timeline_scroll"), (out.inner_rect, out.state.clamped_offset().x)));
     app.tl_header_spill = out.content_size.x - out.inner_rect.width();
+}
+
+fn layer_filter_root(app: &App) -> LayerId {
+    app.tl_layer_drag.map_or(app.s.layer, |d| d.filter_root)
+}
+
+fn displayed_rows(app: &App) -> Vec<usize> {
+    // Rows are the layers not inside a closed folder (`rows[r]` is row r's layer index), or
+    // with View Only the Active Layer on, the active layer alone — or the active folder with
+    // the layers inside it, still respecting closed folders (#529, #653). While a layer drag is
+    // in progress, keep the filter root that was in effect when it started so dragging a child
+    // out of an active folder still has sibling rows to drop on.
+    let filter_root = layer_filter_root(app);
+    {
+        let tl = app.s.timeline();
+        if app.tl_only_active {
+            match tl.layers.iter().enumerate().find(|(_, l)| l.id == filter_root).or_else(|| tl.layers.iter().enumerate().find(|(_, l)| l.id == app.s.layer)) {
+                Some((ai, layer)) if layer.kind == LayerKind::Folder => {
+                    let active = layer.id;
+                    (0..tl.layers.len())
+                        .filter(|&i| (i == ai || tl.is_inside(i, active)) && !app.tl_collapsed.iter().any(|f| tl.is_inside(i, *f) && !tl.is_inside(ai, *f)))
+                        .collect()
+                }
+                Some((ai, _)) => vec![ai],
+                None => Vec::new(),
+            }
+        } else {
+            (0..tl.layers.len()).filter(|&i| !app.tl_collapsed.iter().any(|f| tl.is_inside(i, *f))).collect()
+        }
+    }
+}
+
+pub(crate) fn stagger_rows(app: &App, sel: FrameSel) -> Vec<LayerId> {
+    let layers = &app.s.timeline().layers;
+    let Some((top, bottom)) = sel.rows(layers) else { return Vec::new() };
+    let rows = displayed_rows(app);
+    if !rows.contains(&top) || !rows.contains(&bottom) {
+        return Vec::new();
+    }
+    rows.into_iter().filter(|i| (top..=bottom).contains(i)).filter_map(|i| layers.get(i))
+        .filter(|layer| layer.kind != LayerKind::Folder).map(|layer| layer.id).collect()
 }
 
 /// The timeline panel's body: layers and frames (its header is in the dock's tab row).
@@ -527,9 +615,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let (f0, f1) = sel.frames();
         let gone = sel.layers(&app.s.timeline().layers).is_empty();
         if gone || app.playing || (app.tl_drag == TlDrag::None && !(f0..=f1).contains(&app.s.frame)) {
-            app.frame_sel = None;
+            app.set_frame_selection(None);
         }
     }
+
+    crate::stagger_ui::controls(app, ui.ctx());
 
     // ---- body -----------------------------------------------------------------------------
     let body = ui.available_rect_before_wrap();
@@ -545,6 +635,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let layer_w = (app.tl_layer_w_drag.unwrap_or(app.prefs.timeline_layer_w) + parent_w).min(body.width() - MIN_FRAMES_W).max(MIN_LAYER_W);
     let grid = Rect::from_min_max(pos2(body.left() + layer_w, body.top()), body.right_bottom());
     let frames_total = app.s.frame_count();
+    let padding_target = app.stagger.as_ref().map_or(0, |draft| draft.padding_target(app.s.timeline()));
+    let scroll_extent = app.stagger.as_ref().map_or(frames_total, |draft| frames_total.max(draft.preview_end(app.s.timeline())).max(padding_target));
     app.tl_cell_w = app.tl_cell_w.clamp(*CELL_RANGE.start(), *CELL_RANGE.end());
     // Ctrl+wheel (or pinch) over the frames zooms about the pointer: the frame under it stays put.
     // Room before frame 1: exactly what the playhead's flag needs to be drawn whole when it
@@ -589,29 +681,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // sideways wheels / trackpad swipes scroll the frames (egui turns Shift+wheel into a
     // horizontal delta). Anywhere over the timeline, rows and cells included. Only visible
     // rows and columns are painted, so cost is independent of document size.
-    // Rows are the layers not inside a closed folder (`rows[r]` is row r's layer index), or
-    // with View Only the Active Layer on, the active layer alone — or the active folder with
-    // the layers inside it, still respecting closed folders (#529, #653). While a layer drag is
-    // in progress, keep the filter root that was in effect when it started so dragging a child
-    // out of an active folder still has sibling rows to drop on.
-    let filter_root = app.tl_layer_drag.map_or(app.s.layer, |d| d.filter_root);
-    let rows: Vec<usize> = {
-        let tl = app.s.timeline();
-        if app.tl_only_active {
-            match tl.layers.iter().enumerate().find(|(_, l)| l.id == filter_root).or_else(|| tl.layers.iter().enumerate().find(|(_, l)| l.id == app.s.layer)) {
-                Some((ai, layer)) if layer.kind == LayerKind::Folder => {
-                    let active = layer.id;
-                    (0..tl.layers.len())
-                        .filter(|&i| (i == ai || tl.is_inside(i, active)) && !app.tl_collapsed.iter().any(|f| tl.is_inside(i, *f) && !tl.is_inside(ai, *f)))
-                        .collect()
-                }
-                Some((ai, _)) => vec![ai],
-                None => Vec::new(),
-            }
-        } else {
-            (0..tl.layers.len()).filter(|&i| !app.tl_collapsed.iter().any(|f| tl.is_inside(i, *f))).collect()
-        }
-    };
+    let rows = displayed_rows(app);
     let n_layers = rows.len();
     // Each row is its layer's height (100, 200 or 300 % of a normal or short row, ADR 0061).
     let base_h = base_row_h(app.prefs.timeline_short_rows);
@@ -642,9 +712,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
         app.tl_last_layer = Some(app.s.layer);
     }
+    // The frame grid and edit controls become read-only. The bottom scrollbar
+    // and frame zoom use a separate enabled scope, and wheel navigation ran above.
+    let mut navigation = app.stagger.is_some().then(|| {
+        ui.new_child(egui::UiBuilder::new().id_salt("stagger_navigation").max_rect(body))
+    });
+    if navigation.is_some() {
+        ui.disable();
+    }
+
     let first_row = app.tl_vscroll.floor() as usize;
     let rows_visible = rows_fitting(&heights, first_row, avail);
-    let max_scroll = (frames_total + 30).saturating_sub(visible_cols) as f32;
+    let max_scroll = (scroll_extent + 30).saturating_sub(visible_cols) as f32;
     app.tl_scroll = app.tl_scroll.min(max_scroll.max(0.0));
     // keep the playhead visible while playing
     if app.playing {
@@ -655,6 +734,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     let scroll = app.tl_scroll;
     let first = scroll.floor() as u32;
+    if let Some(draft) = &mut app.stagger {
+        let visible = rows.get(first_row..first_row + rows_visible).unwrap_or_default();
+        draft.prepare(&app.s, visible, first..first + visible_cols + 1, padding_target);
+    }
     let x_of = |f: u32| grid.left() + pad + (f as f32 - scroll) * cell_w;
     // The padding is dead space: a click there means frame 1, never a frame before it.
     let frame_at = |x: f32| ((x - grid.left() - pad) / cell_w + scroll).floor().max(0.0) as u32;
@@ -763,17 +846,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let ruler_resp = ui.interact(ruler, ui.scope_id().with("ruler"), a11y::pointer_only());
     let playhead = f64::from(app.s.frame + 1);
     ruler_resp.widget_info(|| egui::WidgetInfo::slider(true, playhead, tr!("Playhead (frame ruler)")));
-    if (ruler_resp.clicked() || ruler_resp.dragged())
+    let ruler_pressed = ruler_resp.is_pointer_button_down_on() && ui.input(|inp| inp.pointer.primary_pressed());
+    if (ruler_pressed || ruler_resp.clicked() || ruler_resp.dragged())
         && app.onion_ui.drag.is_none()
         && let Some(p) = ruler_resp.interact_pointer_pos() {
             app.playing = false;
-            app.run("timeline.goto", json!({"frame": playhead_target(frame_at(p.x), app.s.frame_count())}));
+            let target = playhead_target(frame_at(p.x), app.s.frame_count());
+            if app.s.frame != target {
+                app.run("timeline.goto", json!({"frame": target}));
+            }
             // The ruler is no layer's frame: a click or drag on it leaves no frames selected,
             // also when the playhead stays inside the selection (#195, after outside PR #222).
             // The frame keys then act as they do with no selection, as in Animate: F5, Shift+F5
             // and Shift+F6 on every layer that reaches the playhead, F6 and F7 on the active
             // layer (ADR 0131).
-            app.frame_sel = None;
+            app.set_frame_selection(None);
         }
     // The onion menu on a right-click, as the markers live here (ADR 0047).
     ruler_resp.context_menu(|ui| crate::onion::menu(app, ui));
@@ -941,7 +1028,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         // on top.
         let nr = ui.interact(name_rect, ui.scope_id().with(("lname", layer.id.0)), if layer.kind == LayerKind::Camera { Sense::click() } else { Sense::click_and_drag() });
         if nr.drag_started_by(egui::PointerButton::Primary) && layer.kind != LayerKind::Camera {
-            app.tl_layer_drag = Some(LayerDrag { layer: layer.id, filter_root });
+            app.tl_layer_drag = Some(LayerDrag { layer: layer.id, filter_root: layer_filter_root(app) });
             // A drag that starts on one of several selected layers takes them all.
             if !is_picked {
                 app.run("layer.select", json!({"layer": layer.id.0}));
@@ -1024,7 +1111,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             app.tl_color_open = None;
             egui::Popup::open_id(ui.ctx(), menu_id);
         }
-        let shown = egui::Popup::menu(&chip_r).id(menu_id).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| color_menu(app, ui, layer.id, layer.color));
+        let shown = egui::Popup::menu(&chip_r)
+            .id(menu_id)
+            .close_behavior(crate::interface::popup_close_behavior(ui.ctx(), egui::PopupCloseBehavior::CloseOnClickOutside))
+            .show(|ui| color_menu(app, ui, layer.id, layer.color));
         if let Some(r) = shown {
             ui.ctx().accesskit_node_builder(r.response.id, |node| {
                 node.set_role(egui::accesskit::Role::Menu);
@@ -1078,16 +1168,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 for id in ["layer.rename", "layer.toggle_visible", "layer.toggle_lock"] {
                     menus::cmd_item(app, ui, id);
                 }
-                if ui.button(tr!("Properties…")).clicked() {
+                if ui.action(tr!("Properties…")).clicked() {
                     crate::layer_props::open(app, Some(layer.id));
                     ui.close();
                 }
-                ui.separator();
-                if ui.button(tr!("Preview Through Camera")).clicked() {
+                ui.rule();
+                if ui.action(tr!("Preview Through Camera")).clicked() {
                     app.toggle_camera_preview();
                     ui.close();
                 }
-                if ui.button(tr!("Remove Camera")).clicked() {
+                if ui.action(tr!("Remove Camera")).clicked() {
                     app.request("camera.remove", json!({}));
                     ui.close();
                 }
@@ -1096,7 +1186,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             for id in ["layer.rename", "layer.new", "layer.new_folder", "layer.delete", "modify.layers_to_symbol"] {
                 menus::cmd_item(app, ui, id);
             }
-            ui.separator();
+            ui.rule();
             for id in ["layer.toggle_visible", "layer.toggle_lock", "layer.toggle_outline"] {
                 menus::cmd_item(app, ui, id);
             }
@@ -1107,7 +1197,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 app.run("layer.set_onion", json!({"layer": layer.id.0}));
             }
             // Opacity (ADR 0111, #279): one click for the usual values; any other in Properties.
-            ui.menu_button(tr!("Opacity"), |ui| {
+            ui.submenu(tr!("Opacity"), |ui| {
                 let now = (layer.shown_opacity() * 100.0).round() as u32;
                 for o in [100u32, 75, 50, 25, 0] {
                     if menus::check_item(ui, &format!("{o} %"), now == o, true) {
@@ -1115,22 +1205,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     }
                 }
             });
-            ui.menu_button(tr!("Layer Height"), |ui| {
+            ui.submenu(tr!("Layer Height"), |ui| {
                 for h in 1..=anicraft_engine::doc::MAX_LAYER_HEIGHT {
                     if menus::check_item(ui, &format!("{} %", u32::from(h) * 100), layer.height() == h, true) {
                         app.run("layer.set_height", json!({"layer": layer.id.0, "height": u32::from(h) * 100}));
                     }
                 }
             });
-            if ui.button(tr!("Properties…")).clicked() {
+            if ui.action(tr!("Properties…")).clicked() {
                 crate::layer_props::open(app, Some(layer.id));
                 ui.close();
             }
             // Layer parenting (ADR 0113): the layer follows the object on its parent layer.
             if layer.can_follow() {
-                ui.menu_button(tr!("Parent"), |ui| crate::parenting::menu(app, ui, layer.id));
+                ui.submenu(tr!("Parent"), |ui| crate::parenting::menu(app, ui, layer.id));
             }
-            ui.separator();
+            ui.rule();
             // Layer type, as check items: Mask (masks the layer below) and Masked.
             if menus::check_item(ui, tr!("Mask"), layer.kind == LayerKind::Mask, !is_folder) {
                 app.request("layer.toggle_mask", json!({"layer": layer.id.0}));
@@ -1153,7 +1243,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             if layer.kind == LayerKind::Normal && !masked && !guided {
                 menus::cmd_item(app, ui, "layer.add_motion_guide");
             }
-            ui.separator();
+            ui.rule();
             for id in ["layer.move_up", "layer.move_down"] {
                 menus::cmd_item(app, ui, id);
             }
@@ -1186,14 +1276,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
         // Spans are solid square blocks, separated by a one-pixel gap rather than outlines:
         // mint holds artwork, violet tweens, graphite is empty. Marks on them are ink.
-        for (ki, k) in layer.keyframes.iter().enumerate() {
-            if k.end() < first || k.start > first + visible_cols {
-                continue;
-            }
+        // Paint one set of glyphs. A draft replaces the row's keys, including
+        // downstream ripple changes, but never changes the editing target.
+        let preview = app.stagger.as_ref().and_then(|draft| draft.preview_row(layer.id));
+        let keys = preview.map_or(&layer.keyframes, |row| &row.keys);
+        let begin = keys.partition_point(|k| k.end() < first);
+        for (ki, k) in keys.iter().enumerate().skip(begin).take_while(|(_, k)| k.start <= first + visible_cols) {
             let x0 = x_of(k.start);
             let x1 = x_of(k.end());
             let span = Rect::from_min_max(pos2(x0, y + 3.0), pos2(x1 - 1.0, y + rh - 3.0));
-            let next_adjacent = layer.keyframes.get(ki + 1).is_some_and(|n| n.start == k.end());
+            let next_adjacent = keys.get(ki + 1).is_some_and(|n| n.start == k.end());
             let motion = k.motion.as_ref();
             let tweened = k.tween.is_some() && next_adjacent && motion.is_none();
             let empty = k.elements.is_empty();
@@ -1206,10 +1298,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             } else {
                 T.span
             };
-            let mark = if empty && !tweened { T.text } else { T.ink };
             cp.rect_filled(span, SQUARE, fill);
+            if let Some(row) = preview {
+                row.highlight(&cp, span, k, x_of);
+            }
+            let ink = |frame, normal| preview.map_or(normal, |row| row.mark(frame, empty, normal));
+            let mark = ink(k.start, if empty && !tweened { T.text } else { T.ink });
             // A muted layer's waveform is faint (ADR 0039).
-            let wave = if layer.muted { T.text_faint } else if empty && !tweened { T.waveform } else { T.ink };
+            let wave = if layer.muted { T.text_faint } else if empty && !tweened { T.waveform } else { mark };
             if let Some(fs) = &k.sound
                 && !waveform(&cp, &app.s.doc, fs, k, span, x0, cell_w, wave)
             {
@@ -1217,6 +1313,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
             }
             let kc = pos2(x0 + cell_w * 0.5, y + rh * 0.5);
+            let scale = if preview.is_some() { (cell_w / 10.0).min(1.0) } else { 1.0 };
             if let Some(m) = motion {
                 // Property keyframes: small diamonds where any property has a key. A frame a
                 // motion path point is pinned to (ADR 0049) has a larger one with a hole, as the
@@ -1225,16 +1322,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 for f in m.key_frames().into_iter().filter(|f| *f > 0 && *f < k.duration) {
                     let c = pos2(x_of(k.start + f) + cell_w * 0.5, kc.y);
                     let pinned = pins.iter().any(|p| p.frame == f);
-                    let r = (cell_w * 0.35).clamp(2.5, 4.5) + if pinned { 1.0 } else { 0.0 };
-                    cp.add(egui::Shape::convex_polygon(vec![c + vec2(0.0, -r), c + vec2(r, 0.0), c + vec2(0.0, r), c + vec2(-r, 0.0)], T.ink, Stroke::NONE));
+                    let r = ((cell_w * 0.35).clamp(2.5, 4.5) + if pinned { 1.0 } else { 0.0 }) * scale;
+                    cp.add(egui::Shape::convex_polygon(vec![c + vec2(0.0, -r), c + vec2(r, 0.0), c + vec2(0.0, r), c + vec2(-r, 0.0)], ink(k.start + f, T.ink), Stroke::NONE));
                     if pinned {
                         cp.circle_filled(c, r * 0.4, T.tween_motion);
                     }
                 }
             } else if tweened && k.duration > 1 {
-                let end = pos2(x1 - cell_w * 0.5 - 4.0, kc.y);
-                cp.line_segment([kc + vec2(5.0, 0.0), end], Stroke::new(1.5, T.tween_line));
-                cp.add(egui::Shape::convex_polygon(vec![end + vec2(0.0, -3.5), end + vec2(5.0, 0.0), end + vec2(0.0, 3.5)], T.tween_line, Stroke::NONE));
+                let end = pos2(x1 - cell_w * 0.5 - 4.0 * scale, kc.y);
+                let line = ink(k.start, T.tween_line);
+                cp.line_segment([kc + vec2(5.0 * scale, 0.0), end], Stroke::new(1.5, line));
+                cp.add(egui::Shape::convex_polygon(vec![end + vec2(0.0, -3.5), end + vec2(5.0 * scale, 0.0), end + vec2(0.0, 3.5)], ink(k.end() - 1, T.tween_line), Stroke::NONE));
             } else if k.tween.is_some() && motion.is_none() && !next_adjacent && k.duration > 1 {
                 // broken tween: dashed line
                 let mut x = kc.x + 6.0;
@@ -1243,13 +1341,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     x += 6.0;
                 }
             } else if k.duration > 1 {
-                let er = Rect::from_center_size(pos2(x1 - cell_w * 0.5 - 1.0, kc.y + 2.0), vec2(5.0, 7.0));
-                cp.rect_stroke(er, 0.0, Stroke::new(1.2, mark), StrokeKind::Inside);
+                let er = Rect::from_center_size(pos2(x1 - cell_w * 0.5 - scale, kc.y + 2.0), vec2(5.0 * scale, 7.0));
+                let end_mark = ink(k.end() - 1, if empty { T.text } else { T.ink });
+                cp.rect_stroke(er, 0.0, Stroke::new(1.2, end_mark), StrokeKind::Inside);
             }
             if empty {
-                cp.circle_stroke(kc, 3.5, Stroke::new(1.5, mark));
+                cp.circle_stroke(kc, 3.5 * scale, Stroke::new((1.5 * scale).max(0.8), mark));
             } else {
-                cp.circle_filled(kc, 4.0, mark);
+                cp.circle_filled(kc, 4.0 * scale, mark);
             }
             // Keyframes that run actions carry an "a" after the dot (Animate puts one there too).
             let after = if k.script.is_some() {
@@ -1268,8 +1367,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         {
             let (f0, f1) = sel.frames();
             let r = Rect::from_min_max(pos2(x_of(f0), y + 1.0), pos2(x_of(f1 + 1) - 1.0, y + rh - 1.0));
-            cp.rect_filled(r, SQUARE, T.selection.gamma_multiply(0.28));
+            if preview.is_none() {
+                cp.rect_filled(r, SQUARE, T.selection.gamma_multiply(0.28));
+            }
             cp.rect_stroke(r, SQUARE, Stroke::new(2.0, T.selection), StrokeKind::Inside);
+        }
+        if let Some(row) = preview {
+            row.accents(&cp, cells, x_of);
         }
         // Where a keyframe drag would drop them: shifted in time and, across rows, onto this row.
         if let (TlDrag::Move { by, rows_by, .. }, Some(sel)) = (app.tl_drag, app.frame_sel)
@@ -1394,7 +1498,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let m = ui.input(|inp| inp.modifiers);
             let grab = app.frame_sel.is_some_and(|s| s.contains(&layers, i, f) && s.has_keys(&layers));
             if !grab && !m.shift && !m.command && span_end_at(p.x).is_none() {
-                app.frame_sel = Some(whole_motion_span(layer, f).unwrap_or(FrameSel::cell(layer.id, f)));
+                app.set_frame_selection(Some(whole_motion_span(layer, f).unwrap_or(FrameSel::cell(layer.id, f))));
                 select_here(app, f);
             }
         }
@@ -1412,13 +1516,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             if grab.is_some() {
                 app.tl_drag = TlDrag::Move { grab: f, by: 0, grab_row: i, rows_by: 0 };
             } else if let Some(sel) = span {
-                app.frame_sel = Some(sel);
+                app.set_frame_selection(Some(sel));
                 app.tl_drag = TlDrag::Move { grab: f, by: 0, grab_row: i, rows_by: 0 };
                 select_here(app, f);
             } else {
-                app.frame_sel = Some(FrameSel::cell(layer.id, f));
+                app.set_frame_selection(Some(FrameSel::cell(layer.id, f)));
                 app.tl_drag = TlDrag::Select;
                 select_here(app, f);
+                // The old artwork is let go at once, the new selected when the drag ends (#1025).
+                app.invoke("edit.deselect");
                 // A drag that starts on a keyframe nobody selected selects frames, as in
                 // Animate. Someone who meant to move the keyframe reads how (#344).
                 if layer.keyframe_starting_at(f).is_some() {
@@ -1497,7 +1603,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     // The selection follows the frames: shifted in time and onto the target rows.
                     let shift_by = |f: u32| (i64::from(f) + by).max(0) as u32;
                     let row_of = |id: LayerId| layers.iter().position(|l| l.id == id).and_then(|r| layers.get((r as i64 + rows_by).max(0) as usize)).map_or(id, |l| l.id);
-                    app.frame_sel = Some(FrameSel { anchor: (row_of(sel.anchor.0), shift_by(sel.anchor.1)), head: (row_of(sel.head.0), shift_by(sel.head.1)) });
+                    app.set_frame_selection(Some(FrameSel { anchor: (row_of(sel.anchor.0), shift_by(sel.anchor.1)), head: (row_of(sel.head.0), shift_by(sel.head.1)) }));
                     let n = f1 - f0 + 1;
                     // One sentence per direction; the frame count is a phrase of its own.
                     let frames = trn!("{n} frame", "{n} frames", n);
@@ -1516,11 +1622,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     }
                 }
             }
+            if matches!(app.tl_drag, TlDrag::Select | TlDrag::Move { .. }) {
+                // What the drag itself said (the move hint, or what moved) stays: the
+                // selection count joins it instead of replacing it.
+                let said = app.status.as_ref().filter(|s| !s.error).map(|s| s.text.clone());
+                select_frame_art(app);
+                if let (Some(said), Some(status)) = (said, app.status.as_ref()) && status.text != said {
+                    let text = format!("{said} {}", status.text);
+                    app.status_ok(text);
+                }
+            }
             app.tl_drag = TlDrag::None;
         }
         if cr.clicked()
             && let Some(p) = cr.interact_pointer_pos()
         {
+            app.restored_stagger = None;
             let f = frame_at(p.x);
             let ctrl = ui.input(|inp| inp.modifiers.command);
             match app.frame_sel.as_mut() {
@@ -1529,6 +1646,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 _ => app.frame_sel = Some(whole_motion_span(layer, f).filter(|_| !ctrl).unwrap_or(FrameSel::cell(layer.id, f))),
             }
             select_here(app, f);
+            select_frame_art(app);
         }
         // Right-click: keep a selection under the pointer, else select that frame; then offer
         // the frame actions (which act on the selection).
@@ -1537,76 +1655,82 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         {
             let f = frame_at(p.x);
             if !app.frame_sel.is_some_and(|s| s.contains(&layers, i, f)) {
-                app.frame_sel = Some(FrameSel::cell(layer.id, f));
+                app.set_frame_selection(Some(FrameSel::cell(layer.id, f)));
                 select_here(app, f);
+                select_frame_art(app);
             } else {
                 app.playing = false;
             }
         }
         cr.context_menu(|ui| {
             ui.set_min_width(220.0);
+            let here = app.s.active_layer().and_then(|l| l.keyframe_at(app.s.frame));
+            let motion = here.is_some_and(|k| k.motion.is_some());
+            let tween = here.and_then(|k| k.tween.as_ref()).map(|t| t.kind);
+            if motion {
+                menus::cmd_item(app, ui, "timeline.create_tween");
+                menus::cmd_item(app, ui, "timeline.remove_tween");
+            } else if let Some(kind) = tween {
+                menus::cmd_item(app, ui, "timeline.create_motion_tween");
+                menus::cmd_item(app, ui, if kind == TweenKind::Shape { "timeline.create_tween" } else { "timeline.create_shape_tween" });
+                menus::cmd_item(app, ui, "timeline.remove_tween");
+            } else {
+                menus::cmd_item(app, ui, "timeline.create_motion_tween");
+                menus::cmd_item(app, ui, "timeline.create_tween");
+                menus::cmd_item(app, ui, "timeline.create_shape_tween");
+                if app.frame_sel.is_some_and(|s| s.has_tweens(&app.s.timeline().layers)) {
+                    menus::cmd_item(app, ui, "timeline.remove_tween");
+                }
+            }
+            ui.rule();
             for id in ["timeline.insert_frame", "timeline.remove_frame", "timeline.insert_keyframe", "timeline.insert_blank_keyframe", "timeline.clear_keyframe"] {
                 menus::cmd_item(app, ui, id);
             }
-            ui.separator();
+            ui.rule();
             for id in ["timeline.cut_frames", "timeline.copy_frames", "timeline.paste_frames"] {
                 menus::cmd_item(app, ui, id);
             }
-            for id in ["timeline.reverse_frames", "timeline.convert_to_frame_by_frame"] {
+            for id in ["timeline.reverse_frames", "timeline.convert_to_frame_by_frame", crate::stagger_ui::COMMAND] {
                 menus::cmd_item(app, ui, id);
             }
-            ui.separator();
             let here = app.s.active_layer().and_then(|l| l.keyframe_at(app.s.frame));
             // A sound on these frames: cut it at the playhead, or shape it (ADR 0039, 0140).
             if here.is_some_and(|k| k.sound.is_some()) {
+                ui.rule();
                 menus::cmd_item(app, ui, "sound.split");
-                if ui.button(tr!("Edit Envelope…")).clicked() {
+                if ui.action(tr!("Edit Envelope…")).clicked() {
                     crate::envelope::open(app);
                     ui.close();
                 }
-                ui.separator();
             }
-            let here = app.s.active_layer().and_then(|l| l.keyframe_at(app.s.frame));
-            if here.is_some_and(|k| k.motion.is_some()) {
-                if ui.button(tr!("Motion Editor")).clicked() {
+            if motion {
+                ui.rule();
+                if ui.action(tr!("Motion Editor")).clicked() {
                     app.show_panel(crate::dock::Panel::MotionEditor);
                     ui.close();
                 }
-                menus::cmd_item(app, ui, "timeline.create_tween");
-                menus::cmd_item(app, ui, "timeline.remove_tween");
-                ui.separator();
+                ui.rule();
                 let (split, join) = motion_cuts(app);
-                if ui.add_enabled(split, egui::Button::new(tr!("Split Motion"))).clicked() {
+                if ui.add_enabled(split, crate::interface::Action::new(tr!("Split Motion"))).clicked() {
                     split_motion(app);
                     ui.close();
                 }
-                if ui.add_enabled(join.is_some(), egui::Button::new(tr!("Join Motion"))).clicked() {
+                if ui.add_enabled(join.is_some(), crate::interface::Action::new(tr!("Join Motion"))).clicked() {
                     join_motion(app, join);
                     ui.close();
                 }
                 return;
             }
-            let tween = here.and_then(|k| k.tween.clone());
-            match tween {
-                Some(t) => {
-                    menus::cmd_item(app, ui, "timeline.create_motion_tween");
-                    menus::cmd_item(app, ui, if t.kind == TweenKind::Shape { "timeline.create_tween" } else { "timeline.create_shape_tween" });
-                    menus::cmd_item(app, ui, "timeline.remove_tween");
-                    ui.separator();
-                    // Eases (ADR 0081): the window, and an ease carried from one tween to another.
-                    if ui.button(tr!("Edit Ease…")).clicked() {
-                        crate::ease_editor::open_here(app);
-                        ui.close();
-                    }
-                    menus::cmd_item(app, ui, "ease.copy");
-                    if app.s.ease_clipboard.is_some() {
-                        menus::cmd_item(app, ui, "ease.paste");
-                    }
+            if tween.is_some() {
+                ui.rule();
+                // Eases (ADR 0081): the window, and an ease carried from one tween to another.
+                if ui.action(tr!("Edit Ease…")).clicked() {
+                    crate::ease_editor::open_here(app);
+                    ui.close();
                 }
-                None => {
-                    menus::cmd_item(app, ui, "timeline.create_motion_tween");
-                    menus::cmd_item(app, ui, "timeline.create_tween");
-                    menus::cmd_item(app, ui, "timeline.create_shape_tween");
+                menus::cmd_item(app, ui, "ease.copy");
+                if app.s.ease_clipboard.is_some() {
+                    menus::cmd_item(app, ui, "ease.paste");
                 }
             }
         });
@@ -1844,6 +1968,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         });
     }
 
+    let ui = navigation.as_mut().unwrap_or(ui);
     // Horizontal scrollbar under the frames: the thumb is the visible part of the timeline.
     let bar = Rect::from_min_max(pos2(grid.left(), body.bottom() - FOOTER_H), body.right_bottom());
     painter.rect_filled(bar, 0.0, T.panel_alt);
@@ -1853,7 +1978,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let zoom_area = Rect::from_min_max(pos2((bar.right() - ZOOM_W).max(bar.left()), bar.top()), bar.right_bottom());
     let bar = Rect::from_min_max(bar.left_top(), pos2(zoom_area.left(), bar.bottom()));
     let track = bar.shrink2(vec2(10.0, (FOOTER_H - 12.0) * 0.5));
-    let content = (frames_total + 30).max(visible_cols) as f32;
+    let content = (scroll_extent + 30).max(visible_cols) as f32;
     let frac = (visible_cols as f32 / content).clamp(0.05, 1.0);
     let thumb_w = (track.width() * frac).max(TARGET);
     let travel = (track.width() - thumb_w).max(1.0);
@@ -1890,7 +2015,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 fn color_menu(app: &mut App, ui: &mut egui::Ui, layer: LayerId, color: anicraft_engine::doc::Rgba) {
     use anicraft_engine::doc::Rgba;
     ui.set_min_width(200.0);
-    ui.label(text(Type::Caption, tr!("Layer colour")));
+    ui.caption(text(Type::Caption, tr!("Layer colour")));
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
         ui.set_max_width(6.0 * 24.0);
@@ -1909,21 +2034,21 @@ fn color_menu(app: &mut App, ui: &mut egui::Ui, layer: LayerId, color: anicraft_
             }
         }
     });
-    ui.separator();
+    ui.rule();
     // Any other colour: typed as hex, or picked in Layer Properties.
     ui.horizontal(|ui| {
         let id = ui.scope_id().with(("layer_hex", layer.0));
         let mut hex = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| color.to_hex());
-        let r = with_type(ui, Type::Data, |ui| ui.add(egui::TextEdit::singleline(&mut hex).desired_width(72.0).char_limit(9))).named(tr!("Layer colour as hex"));
+        let r = with_type(ui, Type::Data, |ui| ui.add(crate::interface::Input::new(&mut hex).desired_width(72.0).char_limit(9))).named(tr!("Layer colour as hex"));
         if r.changed() {
             ui.data_mut(|d| d.insert_temp(id, hex.clone()));
         }
-        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        if crate::interface::entered(&r) {
             ui.data_mut(|d| d.remove::<String>(id));
             let typed = if hex.starts_with('#') { hex.trim().to_string() } else { format!("#{}", hex.trim()) };
             app.run("layer.set_color", json!({"layer": layer.0, "color": typed}));
         }
-        if ui.button(tr!("More…")).on_hover_text(tr!("Pick any colour in Layer Properties")).clicked() {
+        if ui.action(tr!("More…")).on_hover_text(tr!("Pick any colour in Layer Properties")).clicked() {
             crate::layer_props::open(app, Some(layer));
             ui.close();
         }
@@ -1952,7 +2077,7 @@ fn frame_view_button(app: &mut App, ui: &mut egui::Ui) {
                 app.tl_cell_w = w;
             }
         }
-        ui.separator();
+        ui.rule();
         if menus::check_item(ui, tr!("Short"), app.prefs.timeline_short_rows, true) {
             let mut p = app.prefs.clone();
             p.timeline_short_rows = !p.timeline_short_rows;
@@ -2026,25 +2151,30 @@ pub fn frame_text(layer: &Layer, frame: u32) -> Option<String> {
 }
 
 /// The active layer's spans as a list under its frame grid's node: each says its frames, what
-/// is there and its tween; the one under the playhead is selected; a reader's click moves the
-/// playhead there.
+/// is there and its tween; the one under the playhead is selected; a reader's click acts as
+/// a click on the span's first frame does.
 fn frame_nodes(app: &mut App, ui: &mut egui::Ui, grid: &egui::Response, layer: &Layer, x_of: impl Fn(u32) -> f32, y: f32) {
     use egui::accesskit::{Action, Role};
     let ctx = ui.ctx().clone();
     let child = ui.new_child(egui::UiBuilder::new().id_salt(("frame_list", layer.id.0)).accessibility_parent(grid.id).max_rect(grid.rect).sense(Sense::hover()));
     let ak = |r: Rect| egui::accesskit::Rect { x0: r.min.x.into(), y0: r.min.y.into(), x1: r.max.x.into(), y1: r.max.y.into() };
-    let total = layer.keyframes.len();
+    let preview = app.stagger.as_ref().and_then(|d| d.preview_row(layer.id));
+    let keys = preview.map_or(&layer.keyframes, |row| &row.keys);
+    // The cached neighbours establish adjacency, but aren't part of the visible preview list.
+    let begin = if preview.is_some() { keys.partition_point(|k| x_of(k.end()) <= grid.rect.left()) } else { 0 };
+    let end = if preview.is_some() { keys.partition_point(|k| x_of(k.start) < grid.rect.right()) } else { keys.len() };
+    let total = end.saturating_sub(begin);
     ctx.accesskit_node_builder(child.unique_id(), |n| {
         n.set_role(Role::List);
         n.set_label(trn!("{n} keyframe span on {name}", "{n} keyframe spans on {name}", total, name = layer.name));
         n.set_bounds(ak(grid.rect));
     });
     let mut goto = None;
-    for (ki, k) in layer.keyframes.iter().enumerate().take(MAX_SPAN_NODES) {
+    for (ki, k) in keys.iter().enumerate().skip(begin).take(total.min(MAX_SPAN_NODES)) {
         let id = child.unique_id().with(("span", k.start));
         let r = Rect::from_min_max(pos2(x_of(k.start), y), pos2(x_of(k.end()), y + ROW_H)).intersect(grid.rect);
         child.interact(Rect::from_center_size(r.center(), egui::Vec2::ZERO), id, Sense::hover());
-        let next_adjacent = layer.keyframes.get(ki + 1).is_some_and(|n| n.start == k.end());
+        let next_adjacent = keys.get(ki + 1).is_some_and(|n| n.start == k.end());
         let name = span_text(k, next_adjacent);
         ctx.accesskit_node_builder(id, |n| {
             n.set_role(Role::ListItem);
@@ -2053,9 +2183,11 @@ fn frame_nodes(app: &mut App, ui: &mut egui::Ui, grid: &egui::Response, layer: &
             if r.is_positive() {
                 n.set_bounds(ak(r));
             }
-            n.set_position_in_set(ki + 1);
+            n.set_position_in_set(ki - begin + 1);
             n.set_size_of_set(total);
-            n.add_action(Action::Click);
+            if app.stagger.is_none() {
+                n.add_action(Action::Click);
+            }
         });
         if ctx.input(|i| i.has_accesskit_action_request(id, Action::Click)) {
             goto = Some(k.start);
@@ -2071,7 +2203,10 @@ fn frame_nodes(app: &mut App, ui: &mut egui::Ui, grid: &egui::Response, layer: &
     }
     if let Some(f) = goto {
         app.playing = false;
+        app.timeline_focus = true;
+        app.frame_sel = Some(whole_motion_span(layer, f).unwrap_or(FrameSel::cell(layer.id, f)));
         app.run("timeline.goto", json!({"frame": f}));
+        select_frame_art(app);
     }
 }
 
@@ -2134,14 +2269,6 @@ pub fn button_states(app: &App) -> Option<[&'static str; 4]> {
 }
 
 /// The timeline header, left to right: transport, readouts, frame and tween buttons.
-/// The frame rate as the header shows it: whole rates without decimals ("24 fps"), others
-/// with as many as they need ("29.97 fps", "12.5 fps").
-fn fps_label(fps: f32) -> String {
-    let s = format!("{fps:.2}");
-    let s = s.trim_end_matches('0').trim_end_matches('.');
-    format!("{s} fps")
-}
-
 /// Side padding of the header's frame and frame-rate fields (points).
 const FIELD_PAD: f32 = 3.0;
 
@@ -2172,7 +2299,7 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
             // A playhead on an empty cell past the last frame (a click there, #567) is shown as
             // it is: clamping it into the range would count as an edit and pull the playhead back,
             // dropping the cell's selection.
-            ui.add(egui::DragValue::new(&mut go).range(1..=app.s.frame_count().max(1)).clamp_existing_to_range(false).speed(0.25))
+            ui.add(crate::interface::Number::new(&mut go).range(1..=app.s.frame_count().max(1)).speed(0.25).scope_text_style())
         })
         .inner
         .named(tr!("Current frame"))
@@ -2188,16 +2315,26 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
     let field = with_type(ui, Type::Data, |ui| {
         ui.spacing_mut().button_padding.x = FIELD_PAD;
         ui.spacing_mut().interact_size.x = 0.0;
-        ui.add(egui::DragValue::new(&mut rate).custom_formatter(|v, _| fps_label(v as f32)).custom_parser(parse_fps).speed(0.1).range(1.0..=120.0))
+        ui.add(
+            crate::interface::Number::new(&mut rate)
+                .suffix(" fps")
+                .max_decimals(2)
+                .least_decimals(0)
+                .parser(parse_fps)
+                .speed(0.1)
+                .range(1.0..=120.0)
+                .name(tr!("Frame rate")),
+        )
     })
-        .named(tr!("Frame rate"))
-        .on_hover_text(tr!("Frame rate: click to type frames per second, or drag"));
+    .on_hover_text(tr!("Frame rate: click to type frames per second, or drag"));
     ui.spacing_mut().item_spacing.x = gap;
-    if field.changed() && rate != fps {
-        crate::panels::live(app, tr_noop!("Frame rate"), "doc.set_stage", json!({"fps": rate}));
-    }
-    ui.label(text(Type::Data, format!("{:>6.2} s", f as f32 / fps.max(1.0))).color(T.text_dim)).on_hover_text(tr!("Time at the playhead"));
-    ui.separator();
+    crate::panels::transform_fields(app, &[&field], tr_noop!("Frame rate"), |app| {
+        if rate != fps {
+            app.run("doc.set_stage", json!({"fps": rate}));
+        }
+    });
+    ui.caption(text(Type::Data, format!("{:>6.2} s", f as f32 / fps.max(1.0))).color(T.text_dim)).on_hover_text(tr!("Time at the playhead"));
+    ui.rule();
     // Through `invoke`, so the buttons act on the frame selection like the keys do. Icons (the
     // timeline's own marks, each with a plus) keep the header narrow; the name and the key
     // stay in the tooltip and the accessible name (#240).
@@ -2218,15 +2355,15 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
     let in_tween = here.and_then(|k| k.tween.clone());
     let in_motion = here.is_some_and(|k| k.motion.is_some());
     if in_motion {
-        egui::ComboBox::from_id_salt("tl_kind").width(120.0).selected_text(tr!("Motion tween")).show_ui(ui, |ui| {
-            if ui.selectable_label(false, tr!("Motion Editor")).on_hover_text(tr!("Edit the property curves")).clicked() {
+        crate::interface::Picker::new("tl_kind").width(120.0).selected_text(tr!("Motion tween")).show_ui(ui, |ui| {
+            if ui.action(tr!("Motion Editor")).on_hover_text(tr!("Edit the property curves")).clicked() {
                 app.show_panel(crate::dock::Panel::MotionEditor);
             }
-            ui.separator();
-            if ui.selectable_label(false, tr!("Classic tween")).on_hover_text(tr!("Tween to the next keyframe instead")).clicked() {
+            ui.rule();
+            if ui.choice(false, tr!("Classic tween")).on_hover_text(tr!("Tween to the next keyframe instead")).clicked() {
                 app.run("timeline.create_tween", json!({}));
             }
-            if ui.selectable_label(false, tr!("Remove tween")).clicked() {
+            if ui.action(tr!("Remove tween")).clicked() {
                 app.invoke("timeline.remove_tween");
             }
         })
@@ -2244,18 +2381,18 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
             }
             // The tween's kind: classic ⇄ shape (keeping the easing), or none.
             let shape = tw.kind == TweenKind::Shape;
-            egui::ComboBox::from_id_salt("tl_kind").width(104.0).selected_text(if shape { tr!("Shape tween") } else { tr!("Classic tween") }).show_ui(ui, |ui| {
-                if ui.selectable_label(!shape, tr!("Classic tween")).on_hover_text(tr!("Moves, scales, rotates and recolours")).clicked() && shape {
+            crate::interface::Picker::new("tl_kind").width(104.0).selected_text(if shape { tr!("Shape tween") } else { tr!("Classic tween") }).show_ui(ui, |ui| {
+                if ui.choice(!shape, tr!("Classic tween")).on_hover_text(tr!("Moves, scales, rotates and recolours")).clicked() && shape {
                     app.run("timeline.create_tween", json!({}));
                 }
-                if ui.selectable_label(shape, tr!("Shape tween")).on_hover_text(tr!("Also morphs one shape into another")).clicked() && !shape {
+                if ui.choice(shape, tr!("Shape tween")).on_hover_text(tr!("Also morphs one shape into another")).clicked() && !shape {
                     app.run("timeline.create_shape_tween", json!({}));
                 }
-                if ui.selectable_label(false, tr!("Motion tween")).on_hover_text(tr!("Animate each property on its own curve")).clicked() {
+                if ui.choice(false, tr!("Motion tween")).on_hover_text(tr!("Animate each property on its own curve")).clicked() {
                     app.invoke("timeline.create_motion_tween");
                 }
-                ui.separator();
-                if ui.selectable_label(false, tr!("Remove tween")).clicked() {
+                ui.rule();
+                if ui.action(tr!("Remove tween")).clicked() {
                     app.invoke("timeline.remove_tween");
                 }
             })
@@ -2265,14 +2402,20 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
         None if in_motion => {}
         None => {
             // One menu for the three kinds keeps the header short.
-            egui::ComboBox::from_id_salt("tl_create").width(120.0).selected_text(tr!("Create tween")).show_ui(ui, |ui| {
+            crate::interface::Picker::new("tl_create").width(120.0).selected_text(tr!("Create tween")).show_ui(ui, |ui| {
                 for (label, tip, id) in [
                     (tr!("Motion tween"), tr!("Animate this span's object property by property (edit the curves in the Motion Editor)"), "timeline.create_motion_tween"),
                     (tr!("Classic tween"), tr!("Tween to the next keyframe"), "timeline.create_tween"),
                     (tr!("Shape tween"), tr!("Morph this keyframe's shapes into the next keyframe's"), "timeline.create_shape_tween"),
                 ] {
-                    if ui.selectable_label(false, label).on_hover_text(tip).clicked() {
+                    if ui.choice(false, label).on_hover_text(tip).clicked() {
                         app.invoke(id);
+                    }
+                }
+                if app.frame_sel.is_some_and(|s| s.has_tweens(&app.s.timeline().layers)) {
+                    ui.rule();
+                    if ui.action(tr!("Remove tween")).clicked() {
+                        app.invoke("timeline.remove_tween");
                     }
                 }
             })
@@ -2311,6 +2454,134 @@ mod tests {
         assert_eq!(remove_key_params(&app, "timeline.remove_frame"), None);
         app.invoke("timeline.remove_frame");
         assert_eq!((len(&app, a), len(&app, b)), (3, 2), "only the selected layer");
+    }
+
+    /// #985: Create Classic Tween and Create Shape Tween enable and act on every selected layer
+    /// when a frame selection is active.
+    #[test]
+    fn create_tween_acts_on_every_layer_in_frame_selection() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), Some(std::path::PathBuf::from("unused.png")));
+        let a = app.s.layer;
+        app.run("layer.new", json!({}));
+        let b = app.s.layer;
+        // Created while the timeline is 1 frame long, so frames 1.. are empty on this layer.
+        app.run("layer.new", json!({}));
+        let empty = app.s.layer;
+        app.run("timeline.insert_keyframe", json!({"layer": a.0, "frame": 10}));
+        app.run("timeline.insert_keyframe", json!({"layer": b.0, "frame": 10}));
+        app.s.layer = empty;
+        app.s.set_frame(5);
+        assert!(!menus::enabled(&app, "timeline.create_tween"));
+        app.frame_sel = Some(FrameSel { anchor: (a, 3), head: (empty, 5) });
+        assert!(menus::enabled(&app, "timeline.create_tween"));
+        assert!(menus::enabled(&app, "timeline.create_shape_tween"));
+        app.invoke("timeline.create_tween");
+        let kind = |app: &App, id: LayerId| app.s.timeline().layer(id).and_then(|l| l.keyframes.first()).and_then(|k| k.tween.as_ref()).map(|t| t.kind);
+        assert_eq!(kind(&app, a), Some(TweenKind::Classic));
+        assert_eq!(kind(&app, b), Some(TweenKind::Classic));
+        assert_eq!(kind(&app, empty), None);
+        app.invoke("timeline.create_shape_tween");
+        assert_eq!(kind(&app, a), Some(TweenKind::Shape));
+        assert_eq!(kind(&app, b), Some(TweenKind::Shape));
+    }
+
+    /// #985: Remove Tween enables, appears in the context menu for mixed selections (even when
+    /// the active layer has no tween), removes tweens from every selected layer in one undo step,
+    /// and leaves untweened layers unchanged.
+    #[test]
+    fn remove_tween_acts_on_every_selected_layer_and_appears_in_mixed_selection() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), Some(std::path::PathBuf::from("unused.png")));
+        app.show_panel(crate::dock::Panel::Timeline);
+        let a = app.s.layer;
+        app.run("layer.new", json!({}));
+        let b = app.s.layer;
+        app.run("layer.new", json!({}));
+        let plain = app.s.layer;
+        for id in [a, b, plain] {
+            app.run("timeline.insert_keyframe", json!({"layer": id.0, "frame": 10}));
+        }
+        app.run("timeline.create_tween", json!({"layer": a.0, "frame": 0}));
+        app.run("timeline.create_shape_tween", json!({"layer": b.0, "frame": 0}));
+        let kind = |app: &App, id: LayerId| app.s.timeline().layer(id).and_then(|l| l.keyframes.first()).and_then(|k| k.tween.as_ref()).map(|t| t.kind);
+
+        // No frame selection: follows the active layer at the playhead.
+        app.frame_sel = None;
+        app.s.set_frame(4);
+        app.s.layer = plain;
+        assert!(!menus::enabled(&app, "timeline.remove_tween"));
+        app.s.layer = a;
+        assert!(menus::enabled(&app, "timeline.remove_tween"));
+
+        // Mixed selection with the untweened layer active: enabled, and shown in the context menu.
+        app.s.layer = plain;
+        app.frame_sel = Some(FrameSel { anchor: (a, 3), head: (plain, 5) });
+        assert!(menus::enabled(&app, "timeline.remove_tween"));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 940.0));
+        let run_frame = |app: &mut App, events: Vec<Event>| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update
+        };
+        for _ in 0..3 {
+            run_frame(&mut app, Vec::new());
+        }
+        let (cells, x0, cell_w, scroll) = ctx.data(|d| d.get_temp::<(Rect, f32, f32, f32)>(egui::Id::unique("tl_geometry"))).expect("the timeline drew");
+        let cell = pos2(x0 + (4.5 - scroll) * cell_w, cells.center().y);
+        let open_menu = |app: &mut App| {
+            let secondary = |pressed| Event::PointerButton { pos: cell, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+            run_frame(app, vec![Event::PointerMoved(cell)]);
+            run_frame(app, vec![secondary(true)]);
+            run_frame(app, vec![secondary(false)]);
+            run_frame(app, Vec::new()).expect("context menu tree")
+        };
+        fn popup_nodes<'a>(ctx: &egui::Context, tree: &'a egui::accesskit::TreeUpdate) -> Vec<&'a egui::accesskit::Node> {
+            let ids: std::collections::HashSet<egui::accesskit::NodeId> = ctx.viewport(|vp| {
+                vp.prev_pass
+                    .widgets
+                    .layers()
+                    .filter(|(l, _)| l.order == egui::Order::Foreground)
+                    .flat_map(|(_, ws)| ws.iter().map(|w| w.id.accesskit_id()))
+                    .collect()
+            });
+            tree.nodes.iter().filter(|(id, _)| ids.contains(id)).map(|(_, n)| n).collect()
+        }
+        let tree = open_menu(&mut app);
+        assert!(egui::Popup::is_any_open(&ctx), "context menu opened");
+        let items = popup_nodes(&ctx, &tree);
+        let remove_bounds = items
+            .iter()
+            .find(|n| n.label().is_some_and(|l| l.trim() == "Remove Tween"))
+            .map(|n| {
+                assert!(!n.is_disabled(), "Remove Tween must be enabled in a mixed selection");
+                n.bounds().expect("Remove Tween bounds")
+            })
+            .expect("Remove Tween must appear in the context menu for a mixed selection");
+        let btn = pos2(((remove_bounds.x0 + remove_bounds.x1) * 0.5) as f32, ((remove_bounds.y0 + remove_bounds.y1) * 0.5) as f32) / ctx.pixels_per_point();
+        let before = app.s.doc.clone();
+        let plain_before = app.s.timeline().layer(plain).expect("plain").clone();
+        let steps = app.s.history_len();
+        click(&ctx, &mut app, btn, Modifiers::NONE);
+        assert_eq!(kind(&app, a), None, "classic tween removed");
+        assert_eq!(kind(&app, b), None, "shape tween removed");
+        assert_eq!(app.s.timeline().layer(plain).expect("plain"), &plain_before, "untweened layer unchanged");
+        assert_eq!(app.s.history_len(), steps + 1, "one undo step");
+
+        // With no tweens left in the selection, Remove Tween is disabled and absent from the context menu.
+        assert!(!menus::enabled(&app, "timeline.remove_tween"));
+        let tree_after = open_menu(&mut app);
+        assert!(egui::Popup::is_any_open(&ctx), "context menu reopened");
+        let items_after = popup_nodes(&ctx, &tree_after);
+        assert!(items_after.iter().any(|n| n.label().is_some_and(|l| l.trim() == "Create Classic Tween")), "frame context menu reopened");
+        assert!(!items_after.iter().any(|n| n.label().is_some_and(|l| l.trim() == "Remove Tween")), "Remove Tween should not appear when no selected layer has a tween");
+
+        // One undo restores both tweens.
+        app.invoke("edit.undo");
+        assert_eq!(app.s.doc, before);
+        assert_eq!(kind(&app, a), Some(TweenKind::Classic));
+        assert_eq!(kind(&app, b), Some(TweenKind::Shape));
     }
 
     /// #440: a layer named after a long file (an imported sound) ran under the row's eye, lock
@@ -2398,11 +2669,35 @@ mod tests {
 
     #[test]
     fn frame_rates_read_without_needless_decimals() {
-        assert_eq!(fps_label(24.0), "24 fps");
-        assert_eq!(fps_label(30.0), "30 fps");
-        assert_eq!(fps_label(29.97), "29.97 fps");
-        assert_eq!(fps_label(12.5), "12.5 fps");
-        assert_eq!(fps_label(120.0), "120 fps");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::interface::install(&ctx);
+        crate::theme::apply(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(240.0, 60.0));
+        for (fps, expect) in [(24.0_f32, "24 fps"), (30.0, "30 fps"), (29.97, "29.97 fps"), (12.5, "12.5 fps"), (120.0, "120 fps")] {
+            let mut rate = fps;
+            let mut last = None;
+            for _ in 0..2 {
+                crate::interface::before_input(&ctx, 1.0);
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    ui.add(
+                        crate::interface::Number::new(&mut rate)
+                            .suffix(" fps")
+                            .max_decimals(2)
+                            .least_decimals(0)
+                            .parser(parse_fps)
+                            .speed(0.1)
+                            .range(1.0..=120.0)
+                            .name(tr!("Frame rate")),
+                    );
+                });
+                out.textures_delta.clear();
+                last = out.platform_output.accesskit_update;
+            }
+            let tree = last.expect("accesskit tree");
+            let node = tree.nodes.iter().map(|(_, n)| n).find(|n| n.label() == Some("Frame rate")).expect("Frame rate node");
+            assert_eq!(node.value(), Some(expect), "fps {fps} formats without needless decimals");
+        }
     }
 
     #[test]
@@ -2698,6 +2993,52 @@ mod tests {
         assert_eq!(parse_fps("NaN"), None);
     }
 
+    /// The current frame reads in the accent colour and the large data face, as it always has:
+    /// the field draws with the header scope's text style, not a plain field's.
+    #[test]
+    fn the_current_frame_reads_in_the_accent_data_face() {
+        fn texts(shape: &egui::Shape, out: &mut Vec<egui::epaint::TextShape>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.clone()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut app = App::with_context(
+            &ctx,
+            anicraft_engine::Session::new(anicraft_engine::doc::sample::demo()),
+            Some(std::path::PathBuf::from("unused.png")),
+        );
+        settle(&ctx, &mut app);
+        ctx.enable_accesskit();
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 940.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        let tree = out.platform_output.accesskit_update.expect("the accessibility tree");
+        let ppp = ctx.pixels_per_point();
+        let field: Vec<Rect> = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.label() == Some("Current frame"))
+            .filter_map(|(_, n)| n.bounds())
+            .map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32) / ppp, pos2(b.x1 as f32, b.y1 as f32) / ppp))
+            .collect();
+        assert_eq!(field.len(), 1, "one current-frame field");
+        let shown = (app.s.frame + 1).to_string();
+        let mut all = Vec::new();
+        out.shapes.iter().for_each(|c| texts(&c.shape, &mut all));
+        let near: Vec<String> = all.iter().filter(|t| field[0].intersects(t.visual_bounding_rect())).map(|t| t.galley.job.text.clone()).collect();
+        let inside: Vec<_> =
+            all.iter().filter(|t| field[0].expand(1.0).contains_rect(t.visual_bounding_rect()) && t.galley.job.text.trim() == shown).collect();
+        assert_eq!(inside.len(), 1, "the frame number is painted once inside its field: {near:?}");
+        let format = &inside[0].galley.job.sections[0].format;
+        let colour =
+            inside[0].override_text_color.unwrap_or(if format.color == Color32::PLACEHOLDER { inside[0].fallback_color } else { format.color });
+        assert_eq!(colour, T.accent_text, "the accent text colour");
+        assert_eq!(format.font_id, font(Type::DataLarge), "the large data face");
+    }
+
     /// #344: a keyframe moves the way it does in Animate: click it, then drag it. The hand
     /// cursor over selected keyframes says it can be dragged; a drag that starts on a keyframe
     /// nobody selected still selects a range of frames, and says how to move one.
@@ -2785,6 +3126,109 @@ mod tests {
         click(&ctx, &mut app, at(past), Modifiers::NONE);
         assert_eq!(app.frame_sel.map(|s| s.frames()), Some((past, past)), "the empty cell is selected");
         assert_eq!(app.s.frame, past, "and the playhead is on it");
+    }
+
+    /// #1025: letting go of a click or a drag on frames selects their artwork at the playhead:
+    /// the clicked layer's alone, every layer's a drag covers, and never a locked layer's or
+    /// what an empty cell's layer had selected before.
+    #[test]
+    fn selecting_frames_selects_their_artwork_on_the_stage() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), Some(std::path::PathBuf::from("unused.png")));
+        app.show_panel(crate::dock::Panel::Timeline);
+        // Four layers of ten frames, a square on each, top to bottom; a second key on the top one.
+        let mut ids = Vec::new();
+        for n in 0..4 {
+            if n > 0 {
+                app.run("layer.new", json!({}));
+            }
+            app.run("draw.rect", json!({"x": 60 * n, "y": 0, "w": 40, "h": 40, "object": true}));
+            if n == 0 {
+                // A new layer is as long as the ones there.
+                app.run("timeline.insert_frame", json!({"layer": app.s.layer.0, "frame": 0, "count": 9}));
+            }
+            ids.insert(0, app.s.layer);
+        }
+        let top = ids[0];
+        app.run("timeline.insert_keyframe", json!({"layer": top.0, "frame": 5}));
+        app.run("edit.deselect", json!({}));
+        app.s.set_frame(0);
+        settle(&ctx, &mut app);
+        let Some((cells, x0, cell_w, scroll)) = ctx.data(|d| d.get_temp::<(egui::Rect, f32, f32, f32)>(egui::Id::unique("tl_geometry"))) else { panic!("the timeline drew") };
+        let at = |row: usize, f: u32| pos2(x0 + (f as f32 - scroll) * cell_w + cell_w * 0.5, cells.center().y + row as f32 * cells.height());
+        let steps = app.s.history_len();
+
+        click(&ctx, &mut app, at(1, 3), Modifiers::NONE);
+        assert_eq!((app.s.selected_layers(), app.s.layer, app.s.frame), (vec![ids[1]], ids[1], 3), "the clicked layer's artwork alone");
+        // Shift-click: every layer from there to here.
+        click(&ctx, &mut app, at(3, 4), Modifiers::SHIFT);
+        assert_eq!(app.s.selected_layers(), ids[1..]);
+
+        // A drag: nothing until it ends, then three layers and not the fourth.
+        frame(&ctx, &mut app, vec![Event::PointerMoved(at(0, 2))], Modifiers::NONE);
+        frame(&ctx, &mut app, vec![button(at(0, 2), true, Modifiers::NONE)], Modifiers::NONE);
+        for (row, f) in [(1, 3), (2, 4)] {
+            frame(&ctx, &mut app, vec![Event::PointerMoved(at(row, f))], Modifiers::NONE);
+        }
+        assert!(app.s.selection.is_empty(), "not while it is dragged");
+        frame(&ctx, &mut app, vec![button(at(2, 4), false, Modifiers::NONE)], Modifiers::NONE);
+        settle(&ctx, &mut app);
+        assert_eq!(app.s.selected_layers(), ids[..3]);
+
+        // A locked layer adds nothing; an empty cell leaves nothing selected.
+        app.run("layer.toggle_lock", json!({"layer": ids[1].0, "on": true}));
+        drag(&ctx, &mut app, at(0, 2), at(2, 4), Modifiers::NONE);
+        assert_eq!(app.s.selected_layers(), [ids[0], ids[2]]);
+        click(&ctx, &mut app, at(2, 14), Modifiers::NONE);
+        assert!(app.s.selection.is_empty(), "nothing is on an empty cell");
+        assert_eq!(app.s.history_len(), steps + 1, "the lock is the only undo step");
+
+        // A keyframe dragged away keeps its artwork selected where it lands.
+        click(&ctx, &mut app, at(0, 5), Modifiers::NONE);
+        drag(&ctx, &mut app, at(0, 5), at(0, 7), Modifiers::NONE);
+        assert_eq!((app.s.frame, app.s.selected_layers()), (7, vec![top]));
+        assert_eq!(app.s.timeline().layer(top).and_then(|l| l.keyframe_starting_at(7)), Some(1), "it moved");
+    }
+
+    /// #1025 with Edit Multiple Frames on: its own selection takes the artwork, on the keyframe
+    /// each frame belongs to, so there are never two selections at once.
+    #[test]
+    fn selecting_a_frame_with_edit_multiple_frames_on_makes_one_selection() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), Some(std::path::PathBuf::from("unused.png")));
+        app.run("draw.rect", json!({"x": 0, "y": 0, "w": 40, "h": 40, "object": true}));
+        app.onion.edit_multiple = true;
+        app.frame_sel = Some(FrameSel::cell(app.s.layer, 0));
+        select_frame_art(&mut app);
+        assert!(app.s.selection.is_empty());
+        assert_eq!(app.onion_ui.sel.iter().map(|i| (i.layer, i.frame)).collect::<Vec<_>>(), [(app.s.layer, 0)]);
+    }
+
+    /// #1025: points picked with Subselection are let go when a frame click selects the artwork, so
+    /// Delete takes the artwork and not only those points. For raw shapes and drawing objects.
+    #[test]
+    fn delete_after_a_frame_click_takes_the_artwork_not_points_picked_before() {
+        for object in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), Some(std::path::PathBuf::from("unused.png")));
+            app.show_panel(crate::dock::Panel::Timeline);
+            app.run("draw.rect", json!({"x": 100, "y": 100, "w": 40, "h": 40, "object": object}));
+            app.run("edit.select_all", json!({}));
+            app.tool = crate::app::Tool::Subselect;
+            settle(&ctx, &mut app);
+            if object {
+                app.points = app.s.selected_elements().iter().map(|(_, e)| (e.id, 0, anicraft_engine::geom::edit::ANCHOR)).collect();
+            } else {
+                app.raw_anchors = vec![anicraft_engine::geom::Vec2::new(100.0, 100.0)];
+            }
+            settle(&ctx, &mut app);
+            assert_eq!(app.points.len() + app.raw_anchors.len(), 1, "a point is picked (object: {object})");
+            let Some((cells, x0, cell_w, scroll)) = ctx.data(|d| d.get_temp::<(egui::Rect, f32, f32, f32)>(egui::Id::unique("tl_geometry"))) else { panic!("the timeline drew") };
+            click(&ctx, &mut app, pos2(x0 + (0.5 - scroll) * cell_w, cells.center().y), Modifiers::NONE);
+            let delete = Event::Key { key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+            frame(&ctx, &mut app, vec![delete], Modifiers::NONE);
+            assert!(app.s.elements_on(app.s.layer).is_empty(), "all of the artwork is gone (object: {object})");
+        }
     }
 
     /// #529: the header's View Only the Active Layer toggle leaves the active layer's row alone
@@ -2924,6 +3368,66 @@ mod tests {
         assert_eq!(shown_ids(&app), vec![top], "after the drag ends, the filter follows the now-active child");
     }
 
+    /// A bone, width point or pin picked with a tool must not take Delete ahead of the artwork that
+    /// a frame click selects.
+    #[test]
+    fn a_frame_click_clears_the_tool_selections_delete_would_take() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), Some(std::path::PathBuf::from("unused.png")));
+        let l = app.s.layer;
+        app.run("draw.rect", json!({"x": 0, "y": 0, "w": 20, "h": 20, "fill": "#000000", "stroke": null, "object": true}));
+        app.bone_sel = Some(anicraft_engine::doc::BoneId(1));
+        app.width_sel = Some((anicraft_engine::doc::ElementId(1), 0));
+        app.warp_pin = Some((anicraft_engine::doc::ElementId(1), anicraft_engine::doc::warp::PinId(0)));
+        app.frame_sel = Some(FrameSel::cell(l, 0));
+        select_frame_art(&mut app);
+        assert!(app.bone_sel.is_none() && app.width_sel.is_none() && app.warp_pin.is_none(), "a tool selection survived the frame click");
+        assert!(!app.s.selection.is_empty(), "the artwork is selected");
+        assert_eq!(app.status.as_ref().map(|s| s.text.as_str()), Some("1 element selected"), "the status line says how much artwork was selected");
+    }
+
+    /// With Edit Multiple Frames on, a frame click takes the artwork as its own selection, and the
+    /// playhead's selection lets go.
+    #[test]
+    fn a_frame_click_with_edit_multiple_frames_takes_the_artwork() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), Some(std::path::PathBuf::from("unused.png")));
+        let l = app.s.layer;
+        app.run("draw.rect", json!({"x": 0, "y": 0, "w": 20, "h": 20, "fill": "#000000", "stroke": null, "object": true}));
+        app.onion.edit_multiple = true;
+        app.frame_sel = Some(FrameSel::cell(l, 0));
+        select_frame_art(&mut app);
+        assert_eq!(app.onion_ui.sel.len(), 1, "one item, on its keyframe");
+        assert!(app.s.selection.is_empty(), "the playhead lets go");
+        assert_eq!(app.status.as_ref().map(|s| s.text.as_str()), Some("1 element selected"), "the status line counts the multi-frame selection");
+    }
+
+    /// Selecting frames announces how much artwork they took: several elements count up, and a
+    /// blank frame says nothing is selected — with Edit Multiple Frames on as well as off, where
+    /// the blank frame also lets go of the multi-frame selection from before.
+    #[test]
+    fn selecting_frames_announces_how_much_artwork_was_selected() {
+        for editing in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), Some(std::path::PathBuf::from("unused.png")));
+            let l = app.s.layer;
+            app.run("draw.rect", json!({"x": 0, "y": 0, "w": 20, "h": 20, "fill": "#000000", "stroke": null, "object": true}));
+            app.run("draw.rect", json!({"x": 40, "y": 0, "w": 20, "h": 20, "fill": "#000000", "stroke": null, "object": true}));
+            app.run("timeline.insert_frame", json!({"layer": l.0, "frame": 0, "count": 4}));
+            app.onion.edit_multiple = editing;
+            app.frame_sel = Some(FrameSel::cell(l, 0));
+            select_frame_art(&mut app);
+            assert_eq!(app.status.as_ref().map(|s| s.text.as_str()), Some("2 elements selected"), "both rectangles (Edit Multiple Frames: {editing})");
+            // A blank keyframe past the artwork: nothing is selected, and it says so.
+            app.run("timeline.insert_blank_keyframe", json!({"layer": l.0, "frame": 5}));
+            app.s.set_frame(5);
+            app.frame_sel = Some(FrameSel::cell(l, 5));
+            select_frame_art(&mut app);
+            assert!(app.s.selection.is_empty() && app.onion_ui.sel.is_empty(), "nothing stays selected (Edit Multiple Frames: {editing})");
+            assert_eq!(app.status.as_ref().map(|s| s.text.as_str()), Some("No artwork selected"), "a blank frame says so (Edit Multiple Frames: {editing})");
+        }
+    }
+
     /// #653: at any reachable layers-column width (down to the narrowest), the View Only the
     /// Active Layer toggle never overlaps the parenting toggle or the all-layers controls.
     #[test]
@@ -2956,6 +3460,25 @@ mod tests {
             }
             assert!(!parent.intersects(eye), "Parenting view ({parent:?}) intersects Hide/Show all layers ({eye:?}) at width {width}");
         }
+    }
+
+    #[test]
+    fn a_ruler_press_moves_the_playhead_before_release() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), Some(std::path::PathBuf::from("unused.png")));
+        app.show_panel(crate::dock::Panel::Timeline);
+        let layer = app.s.layer;
+        app.run("timeline.insert_frame", json!({"layer": layer.0, "frame": 0, "count": 7}));
+        app.s.set_frame(0);
+        settle(&ctx, &mut app);
+        let Some((cells, x0, cell_w, scroll)) = ctx.data(|d| d.get_temp::<(Rect, f32, f32, f32)>(egui::Id::unique("tl_geometry"))) else { panic!("the timeline drew") };
+        let target = 3;
+        let at = pos2(x0 + (target as f32 - scroll + 0.5) * cell_w, cells.top() - RULER_H / 2.0);
+        frame(&ctx, &mut app, vec![Event::PointerMoved(at)], Modifiers::NONE);
+        assert_eq!(app.s.frame, 0, "hovering leaves the playhead in place");
+
+        frame(&ctx, &mut app, vec![button(at, true, Modifiers::NONE)], Modifiers::NONE);
+        assert_eq!(app.s.frame, target, "pressing the ruler moves the playhead before release");
     }
 
     #[test]
@@ -3023,5 +3546,182 @@ mod tests {
         assert_eq!(app.s.frame, 3);
         click(&ctx, &mut app, pos2(x(12), y), Modifiers::NONE);
         assert_eq!(app.s.frame, 7);
+    }
+
+    /// The timeline's tween pickers expose tween kinds as `ListBoxOption`s and commands
+    /// ("Motion Editor" and "Remove tween") as menu actions aligned with the choices' left edge.
+    #[test]
+    fn tween_pickers_expose_commands_as_actions_not_options() {
+        use egui::accesskit::{Action as A, ActionRequest, Role, TreeId};
+        let collect_texts = |shapes: Vec<egui::epaint::ClippedShape>| {
+            let mut stack: Vec<egui::Shape> = shapes.into_iter().map(|s| s.shape).collect();
+            let mut out = Vec::new();
+            while let Some(shape) = stack.pop() {
+                match shape {
+                    egui::Shape::Vec(inner) => stack.extend(inner),
+                    egui::Shape::Text(t) => out.push((t.galley.text().to_owned(), t.pos)),
+                    _ => {}
+                }
+            }
+            out
+        };
+        let open_tween_picker = |setup: fn(&mut App)| {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut app = App::with_context(&ctx, anicraft_engine::Session::new(anicraft_engine::doc::sample::demo()), Some(std::path::PathBuf::from("unused.png")));
+            setup(&mut app);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 400.0));
+            let pass = |app: &mut App, events: Vec<egui::Event>| {
+                crate::interface::before_input(&ctx, 1.0);
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                    ui.horizontal(|ui| header_tools(app, ui, 800.0));
+                });
+                out.textures_delta.clear();
+                let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+                (nodes, collect_texts(out.shapes))
+            };
+            let mut nodes = Vec::new();
+            let mut texts = Vec::new();
+            for _ in 0..3 {
+                (nodes, texts) = pass(&mut app, vec![]);
+            }
+            let (combo_id, _) = nodes.iter().find(|(_, n)| n.role() == Role::ComboBox && n.label() == Some("Tween")).expect("Tween ComboBox");
+            let click = egui::Event::AccessKitActionRequest(ActionRequest { action: A::Click, target_tree: TreeId::ROOT, target_node: *combo_id, data: None });
+            let _ = pass(&mut app, vec![click]);
+            for _ in 0..3 {
+                (nodes, texts) = pass(&mut app, vec![]);
+            }
+            (nodes, texts)
+        };
+        let find = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], label: &str| {
+            nodes.iter().map(|(_, n)| n).find(|n| n.label() == Some(label)).cloned().unwrap_or_else(|| panic!("missing {label:?}"))
+        };
+        let caption_x = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], texts: &[(String, Pos2)], label: &str| {
+            let b = find(nodes, label).bounds().unwrap_or_else(|| panic!("missing bounds for {label:?}"));
+            let rect = Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32));
+            texts
+                .iter()
+                .find(|(text, pos)| text == label && rect.expand(2.0).contains(*pos))
+                .map(|(_, pos)| pos.x)
+                .unwrap_or_else(|| panic!("missing painted text {label:?} inside {rect:?} (painted: {texts:?})"))
+        };
+
+        // 1. Classic tween picker: kinds are options, "Remove tween" is an aligned action.
+        let (classic, classic_texts) = open_tween_picker(|app| {
+            app.run("layer.select", json!({"index": 0}));
+            app.s.set_frame(0);
+        });
+        let ct = find(&classic, "Classic tween");
+        assert_eq!((ct.role(), ct.is_selected(), ct.toggled()), (Role::ListBoxOption, Some(true), None));
+        let remove = find(&classic, "Remove tween");
+        assert_eq!((remove.role(), remove.is_selected(), remove.toggled()), (Role::MenuItem, None, None));
+        let classic_choice_x = caption_x(&classic, &classic_texts, "Classic tween");
+        let classic_remove_x = caption_x(&classic, &classic_texts, "Remove tween");
+        assert!((classic_remove_x - classic_choice_x).abs() < 0.5, "Remove tween ({classic_remove_x}) should align with Classic tween ({classic_choice_x})");
+
+        // 2. Motion tween picker: "Motion Editor" and "Remove tween" are aligned actions.
+        let (motion, motion_texts) = open_tween_picker(|app| {
+            app.open_panel(Some("motion"));
+        });
+        let ct = find(&motion, "Classic tween");
+        assert_eq!((ct.role(), ct.is_selected(), ct.toggled()), (Role::ListBoxOption, Some(false), None));
+        let motion_choice_x = caption_x(&motion, &motion_texts, "Classic tween");
+        for cmd in ["Motion Editor", "Remove tween"] {
+            let n = find(&motion, cmd);
+            assert_eq!((n.role(), n.is_selected(), n.toggled()), (Role::MenuItem, None, None), "{cmd} should be an action");
+            let x = caption_x(&motion, &motion_texts, cmd);
+            assert!((x - motion_choice_x).abs() < 0.5, "{cmd} ({x}) should align with Classic tween ({motion_choice_x})");
+        }
+
+        // 3. Create tween picker with a tween inside the frame selection: "Remove tween" is an aligned action.
+        let (create, create_texts) = open_tween_picker(|app| {
+            app.run("layer.select", json!({"index": 0}));
+            let layer = app.s.layer;
+            let end = app.s.doc.frame_count();
+            app.s.set_frame(end);
+            app.frame_sel = Some(FrameSel { anchor: (layer, 0), head: (layer, end) });
+        });
+        let remove = find(&create, "Remove tween");
+        assert_eq!((remove.role(), remove.is_selected(), remove.toggled()), (Role::MenuItem, None, None));
+        let create_choice_x = caption_x(&create, &create_texts, "Classic tween");
+        let create_remove_x = caption_x(&create, &create_texts, "Remove tween");
+        assert!((create_remove_x - create_choice_x).abs() < 0.5, "Remove tween ({create_remove_x}) should align with Classic tween ({create_choice_x})");
+    }
+
+    #[test]
+    fn layer_colour_popup_stays_open_when_clicking_hex_context_menu() {
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::with_context(&ctx, anicraft_engine::Session::new(anicraft_engine::doc::sample::demo()), Some("unused.png".into()));
+        let layer = app.s.layer;
+        let menu_id = egui::Id::unique(("layer_colour", layer.0));
+        settle(&ctx, &mut app);
+        app.tl_color_open = Some(layer);
+        settle(&ctx, &mut app);
+        assert!(egui::Popup::is_id_open(&ctx, menu_id), "layer colour popup opened");
+
+        let find_center = |app: &mut App, label: &str| {
+            crate::interface::before_input(&ctx, 1.0);
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 940.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            let b = out
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .into_iter()
+                .find(|(_, n)| !n.is_hidden() && n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("missing {label:?}"));
+            pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32)
+        };
+        let hex_pt = find_center(&mut app, "Layer colour as hex");
+        click(&ctx, &mut app, hex_pt, Modifiers::NONE);
+        // Right-click the hex field to open Craft's EditMenu overlay.
+        frame(&ctx, &mut app, vec![Event::PointerMoved(hex_pt), Event::PointerButton { pos: hex_pt, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE }], Modifiers::NONE);
+        frame(&ctx, &mut app, vec![Event::PointerButton { pos: hex_pt, button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE }], Modifiers::NONE);
+        settle(&ctx, &mut app);
+        assert!(crate::interface::overlay_open(&ctx), "hex EditMenu overlay opened");
+        assert!(egui::Popup::is_id_open(&ctx, menu_id), "layer colour popup stayed open");
+
+        // Clicking an item in the EditMenu keeps the layer colour popup open.
+        let select_all_pt = find_center(&mut app, "Select All");
+        click(&ctx, &mut app, select_all_pt, Modifiers::NONE);
+        assert!(!crate::interface::overlay_open(&ctx), "clicking Select All closed EditMenu");
+        assert!(egui::Popup::is_id_open(&ctx, menu_id), "clicking hex menu item kept layer colour popup open");
+    }
+
+    #[test]
+    fn escape_during_timeline_frame_rate_drag_reverts_fps_and_undo_step() {
+        use egui::{Event, Key, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::with_context(&ctx, anicraft_engine::Session::new(anicraft_engine::doc::sample::demo()), Some("unused.png".into()));
+        settle(&ctx, &mut app);
+        let before_fps = app.s.doc.stage.fps;
+        let undo_before = app.s.history().undo_len();
+        let at = control_at(&ctx, &mut app, "Frame rate");
+        let end = at + vec2(80.0, 0.0);
+        let press = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame(&ctx, &mut app, vec![Event::PointerMoved(at), press(at, true)], Modifiers::NONE);
+        frame(&ctx, &mut app, vec![Event::PointerMoved(at + vec2(40.0, 0.0))], Modifiers::NONE);
+        frame(&ctx, &mut app, vec![Event::PointerMoved(end)], Modifiers::NONE);
+        assert_ne!(app.s.doc.stage.fps, before_fps, "dragging Frame rate updated fps live");
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+                Event::Key { key: Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+            ],
+            Modifiers::NONE,
+        );
+        frame(&ctx, &mut app, vec![press(end, false)], Modifiers::NONE);
+        settle(&ctx, &mut app);
+        assert_eq!(app.s.doc.stage.fps, before_fps, "Escape reverted Frame rate");
+        assert_eq!(app.s.history().undo_len(), undo_before, "Escape left no undo step");
+        assert!(!app.s.in_gesture());
     }
 }

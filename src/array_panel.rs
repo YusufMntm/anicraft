@@ -1,5 +1,6 @@
 //! The Array panel retains unfinished settings for recovery after cancellation.
 
+use crate::interface::EditorUi as _;
 use crate::a11y::Named;
 use crate::app::{App, Drag};
 use crate::array_gizmo::{Endpoints, Geometry, GizmoDrag, GridGeometry, RADIAL_FIELD_LIMIT};
@@ -557,6 +558,27 @@ impl State {
         !self.reset_pending
     }
 
+    /// Steps a Stage guide's count, returning the new count when it changed.
+    pub(crate) fn wheel_gizmo(&mut self, s: &mut Session, target: CountTarget, steps: i32) -> Option<u32> {
+        if steps == 0 { return None; }
+        let Some(settings) = &self.settings else { return None };
+        let (count, limit) = match target {
+            CountTarget::Instances => (settings.count, MAX_ARRAY_INSTANCES),
+            CountTarget::Grid(axis) => (settings.grid.geometry.counts[axis], settings.grid.count_limit(axis)),
+        };
+        let next = stepped_count(count, steps, limit);
+        if next == count { return None; }
+        let before = self.before_edit(None);
+        let Some(settings) = &mut self.settings else { return None };
+        match target {
+            CountTarget::Instances => settings.count = next,
+            CountTarget::Grid(axis) => settings.grid.set_count(axis, next),
+        }
+        self.record_edit(before, None);
+        self.refresh(s);
+        Some(next)
+    }
+
     pub(crate) fn set_gizmo_geometry(&mut self, s: &mut Session, geometry: Geometry, gesture: Option<EditGesture>) {
         if self.gizmo_geometry().is_none_or(|old| old == geometry) { return; }
         let before = self.before_edit(gesture);
@@ -613,7 +635,7 @@ pub(crate) fn history_command(app: &mut App, redo: bool) -> Option<Value> {
 
 pub(crate) fn history_shortcut(app: &mut App, ctx: &egui::Context) -> bool {
     if !app.s.array_preview_active() || focused_text(ctx).is_some() || app.modal_open()
-        || app.palette.is_some() || egui::Popup::is_any_open(ctx)
+        || app.palette.is_some() || crate::interface::any_popup_open(ctx)
     {
         return false;
     }
@@ -643,9 +665,9 @@ pub(crate) fn edit_bar(app: &mut App, ui: &mut Ui) {
     crate::theme::toolbar_scroll_bars(ui);
     egui::ScrollArea::horizontal().min_scrolled_width(0.0).show(ui, |ui| {
         ui.horizontal_centered(|ui| {
-            ui.label(text(Type::Label, tr!("Array preview")));
+            ui.caption(text(Type::Label, tr!("Array preview")));
             if !app.panel_visible(Panel::Array) || app.dock.is_floating(Panel::Array) {
-                let button = ui.button(tr!("Show Array"));
+                let button = ui.action(tr!("Show Array"));
                 if button.gained_focus() {
                     button.scroll_to_me(None);
                 }
@@ -669,7 +691,7 @@ fn commit_as(state: &mut State, s: &mut Session, ui: &mut Ui) {
     let Some(settings) = state.settings.as_ref().filter(|_| state.active.is_some()) else { return };
     let timeline_supported = state.timeline_mode().is_some();
     let mut output = settings.commit_as;
-    ui.label(text(Type::Label, tr!("Commit As")));
+    ui.caption(text(Type::Label, tr!("Commit As")));
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         for (choice, label) in [
@@ -678,7 +700,7 @@ fn commit_as(state: &mut State, s: &mut Session, ui: &mut Ui) {
         ] {
             let response = ui.add_enabled(
                 !state.reset_pending && (choice == CommitAs::Spatial || timeline_supported),
-                egui::Button::selectable(output == choice, text(Type::Body, label)),
+                crate::interface::Action::choice(output == choice, text(Type::Body, label)),
             );
             let response = if choice == CommitAs::Timeline {
                 response.on_disabled_hover_text(tr!("Timeline Animation is available for Linear and Radial Arrays only."))
@@ -698,7 +720,7 @@ fn commit_as(state: &mut State, s: &mut Session, ui: &mut Ui) {
 }
 
 fn commit_button(state: &mut State, s: &mut Session, ui: &mut Ui) {
-    let commit = ui.add_enabled(state.can_commit(), egui::Button::new(tr!("Commit")));
+    let commit = ui.add_enabled(state.can_commit(), crate::interface::Action::new(tr!("Commit")));
     let commit = if state.timeline_mode().is_none()
         && state.settings.as_ref().is_some_and(|settings| settings.commit_as == CommitAs::Timeline)
     {
@@ -732,11 +754,11 @@ fn finish_buttons(state: &mut State, s: &mut Session, ui: &mut Ui) {
             ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
         }
     } else {
-        ui.label(text(Type::Caption, tr!("Animation settings appear on Commit.")));
+        ui.caption(text(Type::Caption, tr!("Animation settings appear on Commit.")));
     }
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         commit_button(state, s, ui);
-        if ui.button(tr!("Cancel")).clicked() {
+        if ui.action(tr!("Cancel")).clicked() {
             state.finish(s, false);
             ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
         }
@@ -766,7 +788,7 @@ pub(crate) fn show_timeline_modal(app: &mut App, ctx: &egui::Context) {
             egui::vec2(ui.available_width(), target),
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
-                cancel = ui.add_sized([target, target], egui::Button::new(text(Type::Label, "×")))
+                cancel = ui.add_sized([target, target], crate::interface::Action::new(text(Type::Label, "×")))
                     .named(tr!("Close")).on_hover_text(tr!("Close")).clicked();
                 let title = tr!("Create Timeline Animation");
                 title_motion = ui.add_sized(
@@ -780,7 +802,7 @@ pub(crate) fn show_timeline_modal(app: &mut App, ctx: &egui::Context) {
         form_row(ui, FORM_LABEL_DIALOG, tr!("Duration (frames)"), |ui| {
             let max = (anicraft_engine::MAX_FRAME + 1).saturating_sub(app.s.frame).max(2);
             if with_type(ui, Type::Data, |ui| ui.add(
-                egui::DragValue::new(&mut config.frames).range(2..=max).max_decimals(0)
+                crate::interface::Number::new(&mut config.frames).range(2..=max).max_decimals(0)
             )).named(tr!("Duration (frames)")).changed() {
                 config.error = None;
             }
@@ -788,20 +810,20 @@ pub(crate) fn show_timeline_modal(app: &mut App, ctx: &egui::Context) {
         form_row(ui, FORM_LABEL_DIALOG, tr!("Duration (seconds)"), |ui| {
             let seconds = f64::from(config.frames) / f64::from(app.s.doc.stage.fps);
             let formatted = format!("{seconds:.2}");
-            ui.label(text(Type::Data, &formatted))
+            ui.caption(text(Type::Data, &formatted))
                 .named(&tr!("{seconds} seconds", seconds = formatted));
         });
         form_row(ui, FORM_LABEL_DIALOG, tr!("Animation Type"), |ui| {
             if app.array_panel.timeline_mode() == Some(Mode::Radial) {
-                ui.label(text(Type::Body, tr!("Motion Tween"))).named(tr!("Motion Tween"));
+                ui.caption(text(Type::Body, tr!("Motion Tween"))).named(tr!("Motion Tween"));
                 return;
             }
             let before = config.hold;
-            egui::ComboBox::from_id_salt("array_animation_type")
+            crate::interface::Picker::new("array_animation_type")
                 .selected_text(if config.hold { tr!("Hold Keyframes") } else { tr!("Classic Tween") })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut config.hold, false, tr!("Classic Tween"));
-                    ui.selectable_value(&mut config.hold, true, tr!("Hold Keyframes"));
+                    ui.choose(&mut config.hold, false, tr!("Classic Tween"));
+                    ui.choose(&mut config.hold, true, tr!("Hold Keyframes"));
                 })
                 .response
                 .named(tr!("Animation Type"));
@@ -811,11 +833,11 @@ pub(crate) fn show_timeline_modal(app: &mut App, ctx: &egui::Context) {
         });
         if let Some(error) = &config.error {
             egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                ui.label(text(Type::Caption, crate::i18n::t_dyn(&error.to_string())));
+                ui.selectable_caption(Type::Caption, crate::i18n::t_dyn(&error.to_string()), crate::interface::TextTone::Faint);
             });
         }
         if let Some(anicraft_engine::EngineError::ArrayDuration { suggested: Some(frames), .. }) = config.error.as_ref()
-            && ui.button(tr!("Use {frames} frames", frames = frames)).clicked()
+            && ui.action(tr!("Use {frames} frames", frames = frames)).clicked()
         {
             // The engine checked every required key at this exact duration.
             config.frames = *frames;
@@ -823,8 +845,8 @@ pub(crate) fn show_timeline_modal(app: &mut App, ctx: &egui::Context) {
         }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            cancel |= ui.button(tr!("Cancel")).clicked();
-            create = ui.button(tr!("Create Animation")).clicked();
+            cancel |= ui.action(tr!("Cancel")).clicked();
+            create = ui.action(tr!("Create Animation")).clicked();
         });
     });
     if title_motion != egui::Vec2::ZERO {
@@ -882,7 +904,7 @@ pub(crate) fn remember_text_focus(ctx: &egui::Context) {
 }
 
 fn focused_text(ctx: &egui::Context) -> Option<Id> {
-    ctx.memory(|m| m.focused()).filter(|_| ctx.text_edit_focused())
+    ctx.memory(|m| m.focused()).filter(|_| crate::interface::editing_text(ctx))
 }
 
 pub(crate) fn finish_frame(app: &mut App, ctx: &egui::Context) {
@@ -1205,7 +1227,7 @@ pub(crate) fn text_had_escape(ctx: &egui::Context) -> bool {
     current_or_previous_text(ctx).is_some()
 }
 
-fn current_or_previous_text(ctx: &egui::Context) -> Option<Id> {
+pub(crate) fn current_or_previous_text(ctx: &egui::Context) -> Option<Id> {
     // egui surrenders ordinary TextEdit focus before the frame on Escape. DragValue still
     // needs to see the key to discard the typed value rather than applying it on blur.
     let key = text_focus_id(ctx);
@@ -1218,7 +1240,7 @@ pub(crate) fn escape(app: &mut App, ctx: &egui::Context) {
         || app.modal_open()
         || app.palette.is_some()
         || app.dock_view.drag.is_some()
-        || egui::Popup::is_any_open(ctx)
+        || crate::interface::any_popup_open(ctx)
     {
         return;
     }
@@ -1239,6 +1261,7 @@ pub(crate) fn escape(app: &mut App, ctx: &egui::Context) {
 
 /// Called wherever the Array dock tab is drawn.
 pub fn panel(app: &mut App, ui: &mut Ui) {
+    consume_count_wheel_tail(ui);
     app.array_panel.check_draft(&app.s);
     let eligible = app.s.array_preview_active() || source_element(&app.s).is_some();
     let busy = app.playing
@@ -1251,7 +1274,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
     let prior = state.mode();
     let mut mode = prior;
     form_row(ui, FORM_LABEL_DOCK, tr!("Array type"), |ui| {
-        egui::ComboBox::from_id_salt("array_type")
+        crate::interface::Picker::new("array_type")
             .selected_text(match mode {
                 None => tr!("None"),
                 Some(Mode::Linear) => tr!("Linear"),
@@ -1259,13 +1282,13 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
                 Some(Mode::Radial) => tr!("Radial"),
             })
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut mode, None, tr!("None"));
+                ui.choose(&mut mode, None, tr!("None"));
                 ui.add_enabled_ui(eligible, |ui| {
-                    ui.selectable_value(&mut mode, Some(Mode::Linear), tr!("Linear"));
-                    ui.selectable_value(&mut mode, Some(Mode::Grid), tr!("Grid"));
-                    ui.selectable_value(&mut mode, Some(Mode::Radial), tr!("Radial"));
+                    ui.choose(&mut mode, Some(Mode::Linear), tr!("Linear"));
+                    ui.choose(&mut mode, Some(Mode::Grid), tr!("Grid"));
+                    ui.choose(&mut mode, Some(Mode::Radial), tr!("Radial"));
                 });
-                ui.add_enabled(false, egui::Button::selectable(false, tr!("Along Path")));
+                ui.add_enabled(false, crate::interface::Action::choice(false, tr!("Along Path")));
             })
             .response
             .named(tr!("Array type"));
@@ -1283,7 +1306,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
         }
     }
     if !eligible {
-        ui.label(text(Type::Caption, tr!("Select one symbol instance on the active layer to make an array.")));
+        ui.caption(text(Type::Caption, tr!("Select one symbol instance on the active layer to make an array.")));
     }
 
     if let Some(mode) = state.mode() {
@@ -1296,7 +1319,9 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
             let mut gesture = ctx.dragged_id().or_else(|| ctx.drag_stopped_id()).map(|id| EditGesture::Pointer(viewport, id))
                 .or_else(|| focused_text(ctx).map(|id| EditGesture::Text(viewport, id)));
             let before = state.before_edit(gesture);
-            let changed = ui.add_enabled_ui(!state.reset_pending, |ui| {
+            let info = egui::UiStackInfo::default().with_tag(crate::interface::LIVE_EDITS);
+            let changed = ui.scope_builder(egui::UiBuilder::new().ui_stack_info(info), |ui| {
+                if state.reset_pending { ui.disable(); }
                 settings_ui(ui, state, mode, &mut app.scale_lock, &mut gesture)
             }).inner;
             if changed {
@@ -1307,22 +1332,22 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
         }
     }
     if let Some(error) = &state.error {
-        ui.label(text(Type::Caption, crate::i18n::t_dyn(error)));
+        ui.selectable_caption(Type::Caption, crate::i18n::t_dyn(error), crate::interface::TextTone::Faint);
     }
 
     ui.add_space(8.0);
     if state.reset_pending {
-        ui.label(text(Type::Body, tr!("Reset the remembered Array settings?")));
+        ui.caption(text(Type::Body, tr!("Reset the remembered Array settings?")));
         ui.horizontal_wrapped(|ui| {
-            if ui.button(tr!("Reset Settings")).clicked() {
+            if ui.action(tr!("Reset Settings")).clicked() {
                 state.reset(&mut app.s);
                 ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
             }
-            if ui.button(tr!("Keep Settings")).clicked() {
+            if ui.action(tr!("Keep Settings")).clicked() {
                 state.reset_pending = false;
             }
         });
-    } else if ui.add_enabled(state.settings.is_some(), egui::Button::new(tr!("Reset Settings to Defaults"))).clicked() {
+    } else if ui.add_enabled(state.settings.is_some(), crate::interface::Action::new(tr!("Reset Settings to Defaults"))).clicked() {
         if state.customized() {
             state.reset_pending = true;
         } else {
@@ -1331,7 +1356,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
         }
     }
     if state.active.is_some() {
-        ui.separator();
+        ui.rule();
         finish_buttons(state, &mut app.s, ui);
     }
 }
@@ -1398,15 +1423,161 @@ fn settings_ui(ui: &mut Ui, state: &mut State, mode: Mode, scale_lock: &mut bool
     changed
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CountTarget {
+    Instances,
+    Grid(usize),
+}
+
+fn stepped_count(count: u32, steps: i32, limit: u32) -> u32 {
+    count.saturating_add_signed(steps).clamp(1, limit)
+}
+
+fn count_wheel_tail(ctx: &egui::Context) -> Id {
+    Id::unique(("array_count_wheel", ctx.viewport_id()))
+}
+
+// egui smooths a line notch over several frames and keeps the rest in its own
+// wheel state, which clearing `smooth_scroll_delta` cannot reach. While a count
+// tail is alive, a new wheel event over the Stage would otherwise carry that
+// leftover motion into Stage navigation. A cancel ends egui's scroll first, so
+// the new event is smoothed from its own motion alone. Panel count wheels keep
+// their sequence: cancelling there would hand the motion to the dock scroll.
+// Called before egui sees the input, with last frame's Stage canvas.
+pub(crate) fn isolate_count_wheel_residue(ctx: &egui::Context, raw: &mut egui::RawInput, canvas: egui::Rect) {
+    let id = count_wheel_tail(ctx);
+    if !ctx.data(|d| d.get_temp::<bool>(id).unwrap_or_default()) { return; }
+    let pointer = raw.events.iter().rev().find_map(|e| match e {
+        egui::Event::PointerMoved(pos) => Some(*pos),
+        _ => None,
+    }).or_else(|| ctx.input(|i| i.pointer.latest_pos()));
+    if !pointer.is_some_and(|pos| canvas.contains(pos)) { return; }
+    let Some(at) = raw.events.iter().position(|e| matches!(e, egui::Event::MouseWheel { .. })) else { return };
+    raw.events.insert(at, egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::Vec2::ZERO,
+        modifiers: Modifiers::NONE,
+        phase: egui::TouchPhase::Cancel,
+        source: egui::MouseWheelSource::Wheel,
+    });
+}
+
+// egui can keep scrolling after the pointer moves to the Stage. Give each
+// new wheel event its own hit test, even while that tail is still active.
+pub(crate) fn consume_count_wheel_tail(ui: &Ui) -> bool {
+    let id = count_wheel_tail(ui.ctx());
+    if !ui.data(|d| d.get_temp::<bool>(id).unwrap_or_default()) { return false; }
+    let ongoing = ui.input_mut(|input| {
+        if input.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. })) {
+            return false;
+        }
+        input.smooth_scroll_delta = egui::Vec2::ZERO;
+        input.is_scrolling()
+    });
+    if !ongoing { ui.data_mut(|d| d.remove::<bool>(id)); }
+    ongoing && !ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Zoom(_))))
+}
+
+fn count_wheel(ui: &Ui, response: &egui::Response, count: &mut u32, limit: u32) -> bool {
+    ui.ctx().accesskit_node_builder(response.id, |n| n.set_live(egui::accesskit::Live::Polite));
+    let id = response.id.with("wheel_fraction");
+    let Some(steps) = wheel_steps(ui, id, response.hovered().then_some(response.id)) else { return false };
+    let before = *count;
+    *count = stepped_count(before, steps, limit);
+    *count != before
+}
+
+// Avoid projecting a second overlay on ordinary frames. A partial step
+// needs another hit test when the pointer moves away or changes axes.
+pub(crate) fn needs_wheel_hit(ui: &Ui, id: Id) -> bool {
+    ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. })))
+        || ui.data(|d| d.get_temp::<WheelRemainder>(id)).is_some()
+}
+
+// The partial wheel motion a control keeps between frames, and the frame it was last drawn in.
+#[derive(Clone, Copy)]
+struct WheelRemainder {
+    owner: Id,
+    points: f32,
+    frame: u64,
+}
+
+// Some(0) still owns the wheel, including partial steps and momentum.
+pub(crate) fn wheel_steps(ui: &Ui, id: Id, target: Option<Id>) -> Option<i32> {
+    const POINTS_PER_STEP: f32 = 40.0;
+    const MAX_POINTS_PER_PASS: f32 = 8.0 * POINTS_PER_STEP;
+    let frame = ui.ctx().cumulative_frame_nr();
+    let target = target.filter(|_| !crate::interface::any_popup_open(ui.ctx()) && focused_text(ui.ctx()).is_none()
+        && !ui.input(|i| i.pointer.any_down()));
+    // Motion counts only toward the frame it was kept in, or the very next one: a discarded pass
+    // re-runs the same frame number. A control hidden in between (its section collapsed, the panel
+    // closed) drops what it kept.
+    let remainder = match ui.data(|d| d.get_temp::<WheelRemainder>(id)) {
+        Some(r) if Some(r.owner) == target && (r.frame == frame || r.frame.checked_add(1) == Some(frame)) => Some(r.points),
+        Some(_) => {
+            ui.data_mut(|d| d.remove::<WheelRemainder>(id));
+            None
+        }
+        None => None,
+    };
+    let target = target?;
+    let keep = |ui: &Ui, points: f32| ui.data_mut(|d| d.insert_temp(id, WheelRemainder { owner: target, points, frame }));
+
+    // Count raw motion once. Smooth deltas include interpolated passes and
+    // momentum, neither of which is another deliberate step. Zoom-modified
+    // events are the Stage's: they stay in the input and count nothing.
+    let zoom = ui.ctx().options(|o| o.input_options.zoom_modifier);
+    let mut points = 0.0;
+    let mut lines = 0.0;
+    let mut handled = false;
+    ui.input_mut(|input| {
+        input.events.retain(|event| {
+            let egui::Event::MouseWheel { unit, delta, phase, source, modifiers } = event else { return true };
+            if modifiers.matches_any(zoom) || !delta.y.is_finite() || delta.y == 0.0 { return true; }
+            handled = true;
+            if *phase == egui::TouchPhase::Move && *source != egui::MouseWheelSource::Momentum {
+                match unit {
+                    egui::MouseWheelUnit::Point => points += delta.y,
+                    egui::MouseWheelUnit::Line => lines += delta.y,
+                    egui::MouseWheelUnit::Page => lines += delta.y.signum(),
+                }
+            }
+            false
+        });
+        if handled {
+            input.smooth_scroll_delta = egui::Vec2::ZERO;
+        }
+    });
+    if !handled {
+        // No count motion this frame, but the control is drawn, so its partial motion waits on.
+        if let Some(points) = remainder { keep(ui, points); }
+        return None;
+    }
+    let tail = count_wheel_tail(ui.ctx());
+    // Retain partial motion in points so single-point events add up exactly.
+    let total = remainder.unwrap_or(0.0) + lines * POINTS_PER_STEP + points.clamp(-MAX_POINTS_PER_PASS, MAX_POINTS_PER_PASS);
+    let remaining = total % POINTS_PER_STEP;
+    ui.data_mut(|d| {
+        d.insert_temp(tail, true);
+        if remaining == 0.0 {
+            d.remove::<WheelRemainder>(id);
+        } else {
+            d.insert_temp(id, WheelRemainder { owner: target, points: remaining, frame });
+        }
+    });
+    Some((total / POINTS_PER_STEP) as i32)
+}
+
 fn distribution_fields(ui: &mut Ui, settings: &mut Settings, mode: Mode) -> bool {
     let mut changed = false;
     section(ui, "array_distribution", Section::Rule, tr!("Distribution"), None, |ui| {
         if mode != Mode::Grid {
             ui.horizontal_wrapped(|ui| {
-                ui.label(text(Type::Label, tr!("Instances")));
-                changed |= with_type(ui, Type::Data, |ui| {
-                    ui.add(egui::DragValue::new(&mut settings.count).range(1..=MAX_ARRAY_INSTANCES))
-                }).named(tr!("Instances")).changed();
+                ui.caption(text(Type::Label, tr!("Instances")));
+                let response = with_type(ui, Type::Data, |ui| {
+                    ui.add(crate::interface::Number::new(&mut settings.count).range(1..=MAX_ARRAY_INSTANCES))
+                }).named(tr!("Instances"));
+                changed |= count_wheel(ui, &response, &mut settings.count, MAX_ARRAY_INSTANCES) || response.changed();
             });
         }
         match mode {
@@ -1431,10 +1602,11 @@ fn grid_fields(ui: &mut Ui, grid: &mut GridSettings) -> bool {
         form_row(ui, FORM_LABEL_DOCK, label, |ui| {
             ui.horizontal(|ui| {
                 let mut count = grid.geometry.counts[axis];
-                if with_type(ui, Type::Data, |ui| {
-                    ui.add(egui::DragValue::new(&mut count).range(1..=grid.count_limit(axis))
-                        .clamp_existing_to_range(false))
-                }).named(label).changed() {
+                let limit = grid.count_limit(axis);
+                let response = with_type(ui, Type::Data, |ui| {
+                    ui.add(crate::interface::Number::new(&mut count).range(1..=limit))
+                }).named(label);
+                if count_wheel(ui, &response, &mut count, limit) || response.changed() {
                     grid.set_count(axis, count);
                 }
                 if axis == 0 && grid_lock(ui, tr!("Lock row and column counts"), &mut grid.counts_locked)
@@ -1486,7 +1658,7 @@ fn grid_fields(ui: &mut Ui, grid: &mut GridSettings) -> bool {
                     if icon_button(ui, label, Some(grid.property_distribution == mode), icon).clicked() {
                         grid.property_distribution = mode;
                     }
-                    ui.label(text(Type::Caption, label));
+                    ui.caption(text(Type::Caption, label));
                 });
             }
         });
@@ -1512,7 +1684,7 @@ fn stagger_axis_fields(ui: &mut Ui, axis: &mut GridStaggerAxis, label: &str, [ev
     form_row(ui, FORM_LABEL_DOCK, tr!("Every N"), |ui| {
         let mut value = axis.every.get();
         with_type(ui, Type::Data, |ui| {
-            ui.add(egui::DragValue::new(&mut value).range(1..=u32::MAX))
+            ui.add(crate::interface::Number::new(&mut value).range(1..=u32::MAX))
         }).named(every);
         if let Some(value) = NonZeroU32::new(value) {
             axis.every = value;
@@ -1551,11 +1723,11 @@ fn easing_fields(ui: &mut Ui, easing: &mut ArrayEasing, selected: Option<&mut Pr
     let before = easing.clone();
     let mut local_changed = false;
     form_row(ui, FORM_LABEL_DOCK, tr!("Mode"), |ui| {
-        egui::ComboBox::from_id_salt("array_ease_mode")
+        crate::interface::Picker::new("array_ease_mode")
             .width(144.0).truncate().selected_text(mode_label(easing.mode))
             .show_ui(ui, |ui| {
                 for mode in [ArrayEaseMode::Global, ArrayEaseMode::PerSegment] {
-                    ui.selectable_value(&mut easing.mode, mode, mode_label(mode));
+                    ui.choose(&mut easing.mode, mode, mode_label(mode));
                 }
             }).response.named(tr!("Easing mode"));
     });
@@ -1583,7 +1755,7 @@ fn easing_fields(ui: &mut Ui, easing: &mut ArrayEasing, selected: Option<&mut Pr
             }
         }
     });
-    ui.label(text(Type::Label, tr!("Apply to")));
+    ui.caption(text(Type::Label, tr!("Apply to")));
     let labels = [tr!("Distribution"), tr!("Transform"), tr!("Colour Effect"), tr!("Filters")];
     let font = egui::TextStyle::Body.resolve(ui.style());
     let longest = labels.iter().map(|label| {
@@ -1688,16 +1860,17 @@ fn filter_stops(ui: &mut Ui, source: &[FilterEntry], filters: &mut [Filter], ope
                     ui.set_min_width(ui.available_width());
                     changed |= crate::theme::section_with_state(ui, Section::Rule, &heading, open, |ui| {
                         let Some(filter) = filter else {
-                            ui.label(text(Type::Caption, tr!("Uses source settings")));
+                            ui.caption(text(Type::Caption, tr!("Uses source settings")));
                             return false;
                         };
                         let mut values = filter.clone();
                         let edited = if let Filter::Blur { blur_x, blur_y, .. } = &mut values {
-                            ui.horizontal_wrapped(|ui| {
+                            let (bx, by) = ui.horizontal_wrapped(|ui| {
                                 crate::panels::filter_blur_fields(ui, &label, blur_x, blur_y)
-                            }).inner && blur_x.is_finite() && blur_y.is_finite()
+                            }).inner;
+                            (bx.changed() || by.changed()) && blur_x.is_finite() && blur_y.is_finite()
                         } else {
-                            let mut edit = None;
+                            let mut edit = crate::panels::FilterEdit::default();
                             let read_only = !entry.enabled && matches!(values, Filter::AdjustColor { .. });
                             let mut rows = |ui: &mut Ui| {
                                 crate::panels::effect_filter_rows(ui, crate::panels::FilterRows::Array, &label, &mut values, &mut edit)
@@ -1706,7 +1879,7 @@ fn filter_stops(ui: &mut Ui, source: &[FilterEntry], filters: &mut [Filter], ope
                             if let Some(popup) = popup {
                                 *gesture = Some(EditGesture::Picker(ui.ctx().viewport_id(), popup));
                             }
-                            edit.is_some()
+                            edit.label.is_some()
                         };
                         if edited { *filter = values.sanitized(); }
                         edited
@@ -1736,8 +1909,8 @@ fn colour_stop(ui: &mut Ui, stop: &mut ArrayPropertyStop, gesture: &mut Option<E
                 let (mul, add) = form_row(ui, FORM_LABEL_DOCK, label, |ui| {
                     crate::panels::advanced_colour_fields(ui, &mut mv, &mut ov, mul_name, off_name)
                 });
-                if mul && mv.is_finite() { *multiplier = mv / 100.0; }
-                if add && ov.is_finite() { transform.add[i] = ov / 255.0; }
+                if mul.changed() && mv.is_finite() { *multiplier = mv / 100.0; }
+                if add.changed() && ov.is_finite() { transform.add[i] = ov / 255.0; }
             }
             return before != (stop.color, stop.alpha);
         }
@@ -1752,7 +1925,7 @@ fn colour_stop(ui: &mut Ui, stop: &mut ArrayPropertyStop, gesture: &mut Option<E
                     *color = Rgba::hex(u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]]));
                     *gesture = Some(EditGesture::Picker(ui.ctx().viewport_id(), crate::colour::swatch_popup_id(response.id)));
                 }
-                ui.label(text(Type::Data, crate::panels::hex(rgb)));
+                ui.caption(text(Type::Data, crate::panels::hex(rgb)));
             });
             colour_percent(ui, tr!("Tint amount"), amount, 0.0..=100.0);
         }
@@ -1772,13 +1945,13 @@ fn colour_percent(ui: &mut Ui, label: &str, value: &mut f32, range: std::ops::Ra
 
 fn transform_stop(ui: &mut Ui, stop: &mut ArrayPropertyStop, scale_lock: &mut bool) -> bool {
     let mut changed = with_type(ui, Type::Data, |ui| ui.horizontal_wrapped(|ui| {
-        ui.label(text(Type::Label, tr!("Scale")));
+        ui.caption(text(Type::Label, tr!("Scale")));
         let [mut x, mut y] = stop.scale.map(|value| value * 100.0);
         let old = (x, y);
         let limit = 100.0 * ArrayPropertyStop::SCALE_LIMIT;
         let value = |ui: &mut Ui, value: &mut f32, axis: &str, name: &str| {
-            ui.add(egui::DragValue::new(value).range(-limit..=limit).clamp_existing_to_range(false)
-                .prefix(axis).suffix(" %").speed(0.5).max_decimals(1)).named(name).changed()
+            ui.add(crate::interface::Number::new(value).range(-limit..=limit)
+                .prefix(axis).suffix(" %").speed(0.5).max_decimals(1).name(name)).changed()
         };
         let x_changed = value(ui, &mut x, "X ", tr!("Scale X"));
         let y_changed = value(ui, &mut y, "Y ", tr!("Scale Y"));
@@ -1835,7 +2008,7 @@ fn coordinates(ui: &mut Ui, label: &str, [x_name, y_name]: [&str; 2], [x, y]: &m
         let mut changed = false;
         for (value, axis, name) in [(x, "X ", x_name), (y, "Y ", y_name)] {
             changed |= with_type(ui, Type::Data, |ui| {
-                ui.add(egui::DragValue::new(value).range(-100_000.0..=100_000.0).clamp_existing_to_range(false)
+                ui.add(crate::interface::Number::new(value).range(-100_000.0..=100_000.0)
                     .prefix(axis).suffix(suffix).max_decimals(1))
             }).named(name).changed();
         }
@@ -1845,12 +2018,11 @@ fn coordinates(ui: &mut Ui, label: &str, [x_name, y_name]: [&str; 2], [x, y]: &m
 
 fn field(ui: &mut Ui, label: &str, value: &mut f32, suffix: &str, range: std::ops::RangeInclusive<f32>) -> bool {
     ui.horizontal_wrapped(|ui| {
-        ui.label(text(Type::Label, label));
+        ui.caption(text(Type::Label, label));
         with_type(ui, Type::Data, |ui| {
             ui.add(
-                egui::DragValue::new(value)
+                crate::interface::Number::new(value)
                     .range(range)
-                    .clamp_existing_to_range(false)
                     .suffix(suffix)
                     .speed(1.0)
                     .max_decimals(1),
@@ -1956,12 +2128,13 @@ mod tests {
     }
 
     fn frame_at(ctx: &egui::Context, app: &mut App, events: Vec<Event>, time: Option<f64>) -> Vec<(NodeId, Node)> {
-        let input = egui::RawInput {
+        let mut input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 940.0))),
             events,
             time,
             ..Default::default()
         };
+        <App as eframe::App>::raw_input_hook(app, ctx, &mut input);
         let mut out = ctx.run_ui(input, |ui| app.frame(ui));
         out.textures_delta.clear();
         out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
@@ -2126,6 +2299,18 @@ mod tests {
             app.array_panel.request_commit(&mut app.s, false);
             assert_eq!(app.array_panel.timeline_config.as_ref().unwrap().frames, 61);
         }
+    }
+
+    #[test]
+    fn array_preview_exposes_no_unnamed_interactive_stage_node() {
+        let (mut app, ctx) = linear_app();
+        app.array_panel.select_mode(&mut app.s, Some(Mode::Linear));
+        assert!(app.s.array_preview_active());
+        let all = nodes(&ctx, &mut app);
+        let unnamed: Vec<_> =
+            all.iter().filter(|(_, n)| n.role() == Role::Unknown && (n.supports_action(Action::Click) || n.supports_action(Action::Focus))).collect();
+        assert!(unnamed.is_empty(), "interactive nodes without a role: {unnamed:?}");
+        assert!(all.iter().any(|(_, n)| n.role() == Role::Canvas && n.label() == Some("Array placement handles")));
     }
 
     #[test]
@@ -3041,6 +3226,310 @@ mod tests {
         let modifiers = Modifiers::COMMAND | extra;
         frame(ctx, app, vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
         frame(ctx, app, vec![Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers }]);
+    }
+
+    fn wheel_at(ctx: &egui::Context, app: &mut App, label: &str, unit: egui::MouseWheelUnit, y: f32) {
+        let bounds = |app: &mut App| nodes(ctx, app).into_iter()
+            .find(|(_, n)| n.label() == Some(label) && n.numeric_value().is_some()).unwrap().1.bounds().unwrap();
+        let r = bounds(app);
+        let view = (app.view.zoom, app.view.pan);
+        let pos = pos2(((r.x0 + r.x1) / 2.0) as f32, ((r.y0 + r.y1) / 2.0) as f32);
+        frame(ctx, app, vec![Event::PointerMoved(pos), Event::MouseWheel {
+            unit, delta: vec2(0.0, y), modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+        }]);
+        assert_eq!(bounds(app).y0, r.y0, "wheel scrolled the dock");
+        assert_eq!((app.view.zoom, app.view.pan), view, "wheel moved the Stage");
+    }
+
+    #[test]
+    fn count_wheel_accumulates_once_and_updates_preview_and_history() {
+        use egui::MouseWheelUnit::{Line, Point};
+        for mode in [Mode::Linear, Mode::Radial] {
+            let (mut app, ctx) = linear_app();
+            app.array_panel.select_mode(&mut app.s, Some(mode));
+            let stops = nodes(&ctx, &mut app).into_iter().find(|(_, n)| n.label() == Some("Property stops")).unwrap().1;
+            click(&ctx, &mut app, &stops);
+            let start = app.s.selection.len();
+            for _ in 0..3 {
+                wheel_at(&ctx, &mut app, "Instances", Point, 10.0);
+                assert_eq!(app.s.selection.len(), start);
+            }
+            wheel_at(&ctx, &mut app, "Instances", Point, 10.0);
+            assert_eq!(app.s.selection.len(), start + 1);
+            wheel_at(&ctx, &mut app, "Instances", Line, -1.0);
+            assert_eq!(app.s.selection.len(), start);
+            history_key(&ctx, &mut app, Key::Z, Modifiers::NONE);
+            assert_eq!(app.s.selection.len(), start + 1);
+        }
+    }
+
+    #[test]
+    fn stage_count_wheel_follows_linear_radial_and_spiral_guides() {
+        for (mode, spiral) in [(Mode::Linear, false), (Mode::Radial, false), (Mode::Radial, true)] {
+            let (mut app, ctx) = linear_app();
+            app.array_panel.select_mode(&mut app.s, Some(mode));
+            let point = if mode == Mode::Linear {
+                let ends = app.array_panel.gizmo_endpoints().unwrap();
+                [(ends.start[0] + ends.end[0]) * 0.5, ends.start[1]]
+            } else {
+                let mut radial = app.array_panel.settings.as_ref().unwrap().radial;
+                radial.centre = [300.0, 220.0];
+                radial.closed_loop = !spiral;
+                if spiral {
+                    radial.sweep = 720.0;
+                    radial.spiral_offset = 20.0;
+                }
+                app.array_panel.set_gizmo_geometry(&mut app.s, Geometry::Radial(radial), None);
+                let p = radial.point(0.25);
+                [p.x, p.y]
+            };
+            nodes(&ctx, &mut app);
+            let start = app.s.selection.len();
+            let view = (app.view.zoom, app.view.pan);
+            let pos = screen(&app, point);
+            for _ in 0..2 {
+                guide_wheel(&ctx, &mut app, pos, 0.5);
+            }
+            assert_eq!(app.s.selection.len(), start + 1);
+            assert!(app.status.as_ref().is_some_and(|s| s.text.starts_with("Instances:")), "the new count is announced: {:?}", app.status.as_ref().map(|s| &s.text));
+            assert_eq!((app.view.zoom, app.view.pan), view);
+            history_key(&ctx, &mut app, Key::Z, Modifiers::NONE);
+            assert_eq!(app.s.selection.len(), start);
+            app.array_panel.show_gizmo = false;
+            stage_wheel(&ctx, &mut app, pos, 1.0);
+            assert!(app.view.zoom > view.0);
+            assert_eq!(app.s.selection.len(), start);
+        }
+    }
+
+    // The Stage's pan on the first frame of a plain one-line negative wheel nudge, after `before`.
+    fn nudge_pan(before: impl FnOnce(&mut App, &egui::Context)) -> egui::Vec2 {
+        let (mut app, ctx) = linear_app();
+        app.array_panel.select_mode(&mut app.s, Some(Mode::Linear));
+        nodes(&ctx, &mut app);
+        before(&mut app, &ctx);
+        let pos = app.stage_cache.canvas.center();
+        let view = app.view.pan;
+        frame(&ctx, &mut app, vec![Event::PointerMoved(pos), Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, -1.0), modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+        }]);
+        app.view.pan - view
+    }
+
+    // A count wheel's unfinished smoothing must not reach an opposite Stage nudge sent at once.
+    #[test]
+    fn count_wheel_residue_does_not_reverse_the_next_stage_nudge() {
+        use egui::MouseWheelUnit::Line;
+        let alone = nudge_pan(|_, _| {});
+        assert!(alone.y != 0.0, "the nudge did not move the Stage");
+        let panel = nudge_pan(|app, ctx| wheel_at(ctx, app, "Instances", Line, 8.0));
+        assert!((panel - alone).length() < 1e-3, "Instances residue moved the Stage by {panel:?}, alone {alone:?}");
+        let guide = nudge_pan(|app, ctx| {
+            let ends = app.array_panel.gizmo_endpoints().unwrap();
+            let pos = screen(app, [(ends.start[0] + ends.end[0]) * 0.5, ends.start[1]]);
+            frame(ctx, app, vec![Event::PointerMoved(pos), Event::MouseWheel {
+                unit: Line, delta: vec2(0.0, 1.0), modifiers: Modifiers::NONE,
+                phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+            }]);
+        });
+        assert!((guide - alone).length() < 1e-3, "guide residue moved the Stage by {guide:?}, alone {alone:?}");
+    }
+
+    // A wheel with the zoom modifier: over a guide it zooms the Stage and leaves the count alone.
+    fn stage_wheel(ctx: &egui::Context, app: &mut App, pos: Pos2, y: f32) {
+        frame(ctx, app, vec![Event::PointerMoved(pos), Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, y), modifiers: Modifiers::COMMAND,
+            phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+        }]);
+        nodes(ctx, app);
+    }
+
+    // A plain wheel over a guide steps its count.
+    fn guide_wheel(ctx: &egui::Context, app: &mut App, pos: Pos2, y: f32) {
+        frame(ctx, app, vec![Event::PointerMoved(pos), Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, y), modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+        }]);
+        nodes(ctx, app);
+    }
+
+    #[test]
+    fn zoom_wheel_over_a_guide_zooms_the_stage_and_keeps_the_count() {
+        let (mut app, ctx) = linear_app();
+        app.array_panel.select_mode(&mut app.s, Some(Mode::Linear));
+        nodes(&ctx, &mut app);
+        let ends = app.array_panel.gizmo_endpoints().unwrap();
+        let pos = screen(&app, [(ends.start[0] + ends.end[0]) * 0.5, ends.start[1]]);
+        let count = app.array_panel.settings.as_ref().unwrap().count;
+        let (selected, zoom) = (app.s.selection.len(), app.view.zoom);
+        stage_wheel(&ctx, &mut app, pos, 1.0);
+        assert!(app.view.zoom > zoom, "the zoom wheel did not zoom the Stage");
+        assert_eq!(app.array_panel.settings.as_ref().unwrap().count, count, "the zoom wheel edited the count");
+        assert_eq!(app.s.selection.len(), selected);
+    }
+
+    // A wheel over a panel count control with the given modifiers; Ctrl or Cmd is the zoom gesture.
+    fn control_wheel(ctx: &egui::Context, app: &mut App, label: &str, y: f32, modifiers: Modifiers) {
+        let r = nodes(ctx, app).into_iter()
+            .find(|(_, n)| n.label() == Some(label) && n.numeric_value().is_some()).unwrap().1.bounds().unwrap();
+        let pos = pos2(((r.x0 + r.x1) / 2.0) as f32, ((r.y0 + r.y1) / 2.0) as f32);
+        frame(ctx, app, vec![Event::PointerMoved(pos), Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, y), modifiers,
+            phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+        }]);
+    }
+
+    #[test]
+    fn zoom_wheel_over_a_panel_count_neither_counts_nor_spends_partial_motion() {
+        use egui::MouseWheelUnit::Point;
+        let (mut app, ctx) = linear_app();
+        app.array_panel.select_mode(&mut app.s, Some(Mode::Linear));
+        nodes(&ctx, &mut app);
+        let count = |app: &App| app.array_panel.settings.as_ref().unwrap().count;
+        let before = count(&app);
+        wheel_at(&ctx, &mut app, "Instances", Point, 20.0);
+        assert_eq!(count(&app), before);
+        control_wheel(&ctx, &mut app, "Instances", 40.0, Modifiers::COMMAND);
+        assert_eq!(count(&app), before, "the zoom wheel edited the count");
+        // The 20 points kept before the zoom still complete a step with the next plain wheel.
+        wheel_at(&ctx, &mut app, "Instances", Point, 20.0);
+        assert_eq!(count(&app), before + 1, "the zoom wheel spent the partial motion");
+    }
+
+    #[test]
+    fn partial_panel_motion_does_not_finish_a_gesture_after_the_control_is_hidden() {
+        use egui::MouseWheelUnit::Point;
+        let count = |app: &App| app.array_panel.settings.as_ref().unwrap().count;
+        for sign in [1.0, -1.0] {
+            // A fresh app per direction. Two whole steps up first, so a downward step has room.
+            let (mut app, ctx) = linear_app();
+            app.array_panel.select_mode(&mut app.s, Some(Mode::Linear));
+            nodes(&ctx, &mut app);
+            wheel_at(&ctx, &mut app, "Instances", Point, 80.0);
+            let before = count(&app);
+            assert!(before > 1, "the start count leaves no room to step down");
+            wheel_at(&ctx, &mut app, "Instances", Point, sign * 20.0);
+            assert_eq!(count(&app), before, "half a step moved the count");
+            // Hidden between frames: the kept motion must not carry into the reopened control.
+            app.dock.close(Panel::Array);
+            nodes(&ctx, &mut app);
+            app.show_panel(Panel::Array);
+            nodes(&ctx, &mut app);
+            wheel_at(&ctx, &mut app, "Instances", Point, sign * 20.0);
+            assert_eq!(count(&app), before, "sign {sign}: motion from before the panel closed finished a step");
+        }
+    }
+
+    #[test]
+    fn partial_panel_motion_still_finishes_a_gesture_while_the_control_stays_visible() {
+        use egui::MouseWheelUnit::Point;
+        let count = |app: &App| app.array_panel.settings.as_ref().unwrap().count;
+        for sign in [1.0, -1.0] {
+            let (mut app, ctx) = linear_app();
+            app.array_panel.select_mode(&mut app.s, Some(Mode::Linear));
+            nodes(&ctx, &mut app);
+            wheel_at(&ctx, &mut app, "Instances", Point, 80.0);
+            let before = count(&app);
+            wheel_at(&ctx, &mut app, "Instances", Point, sign * 20.0);
+            wheel_at(&ctx, &mut app, "Instances", Point, sign * 20.0);
+            let expected = if sign > 0.0 { before + 1 } else { before - 1 };
+            assert_eq!(count(&app), expected, "sign {sign}: two half steps did not make one step");
+        }
+    }
+
+    #[test]
+    fn stage_count_wheel_announces_the_count_when_the_panel_is_hidden() {
+        let (mut app, ctx) = linear_app();
+        app.array_panel.select_mode(&mut app.s, Some(Mode::Linear));
+        app.dock.close(Panel::Array);
+        nodes(&ctx, &mut app);
+        assert!(!app.panel_visible(Panel::Array), "the Array panel is still on screen");
+        let ends = app.array_panel.gizmo_endpoints().unwrap();
+        let pos = screen(&app, [(ends.start[0] + ends.end[0]) * 0.5, ends.start[1]]);
+        let before = app.array_panel.settings.as_ref().unwrap().count;
+        guide_wheel(&ctx, &mut app, pos, 1.0);
+        let count = app.array_panel.settings.as_ref().unwrap().count;
+        assert_eq!(count, before + 1);
+        // The status line is drawn after the Stage, so the announcement is on the next frame's tree.
+        let tree = frame(&ctx, &mut app, vec![]);
+        let announced = tree.iter().any(|(_, n)| n.live() == Some(egui::accesskit::Live::Polite)
+            && n.value().is_some_and(|v| v.starts_with("Instances:") && v.ends_with(&count.to_string())));
+        assert!(announced, "no polite live node says the new count {count}: {:?}",
+            tree.iter().filter_map(|(_, n)| n.value().map(str::to_owned)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn stage_grid_wheel_respects_lock_and_leaves_interior_and_corners_to_zoom() {
+        let (mut app, ctx) = linear_app();
+        app.array_panel.select_mode(&mut app.s, Some(Mode::Grid));
+        nodes(&ctx, &mut app);
+        let grid = |app: &App| app.array_panel.settings.as_ref().unwrap().grid.geometry;
+        let initial = grid(&app);
+        let [x, y] = initial.start;
+        let [dx, dy] = initial.endpoints().extent();
+        let zoom = app.view.zoom;
+        let top = screen(&app, [x + dx * 0.5, y]);
+        let left = screen(&app, [x, y + dy * 0.5]);
+        let pan = app.view.pan;
+        for pos in [top, left] {
+            frame(&ctx, &mut app, vec![Event::PointerMoved(pos), Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, 20.0), modifiers: Modifiers::NONE,
+                phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Trackpad,
+            }]);
+        }
+        assert_eq!(grid(&app), initial, "partial steps crossed Grid axes");
+        assert_eq!(app.view.pan, pan);
+        guide_wheel(&ctx, &mut app, top, 1.0);
+        let [columns, rows] = initial.counts;
+        assert_eq!(grid(&app).counts, [columns + 1, rows]);
+        guide_wheel(&ctx, &mut app, left, -1.0);
+        assert_eq!(grid(&app).counts, [columns + 1, rows - 1]);
+        let lock = nodes(&ctx, &mut app).into_iter().find(|(_, n)| n.label() == Some("Lock row and column counts")).unwrap().1;
+        click(&ctx, &mut app, &lock);
+        guide_wheel(&ctx, &mut app, left, -1.0);
+        assert_eq!(grid(&app).counts, [columns; 2]);
+        assert_eq!(app.s.selection.len(), (columns * columns) as usize);
+        assert_eq!(app.view.zoom, zoom);
+        for point in [[x + dx * 0.5, y + dy * 0.5], [x + dx, y]] {
+            let pos = screen(&app, point);
+            let before = app.view.zoom;
+            stage_wheel(&ctx, &mut app, pos, 1.0);
+            assert!(app.view.zoom > before);
+            assert_eq!(grid(&app).counts, [columns; 2]);
+        }
+    }
+
+    #[test]
+    fn count_wheel_keeps_grid_axes_independent_until_locked() {
+        use egui::MouseWheelUnit::Line;
+        let (mut app, ctx) = linear_app();
+        app.array_panel.select_mode(&mut app.s, Some(Mode::Grid));
+        let counts = |app: &App| app.array_panel.settings.as_ref().unwrap().grid.geometry.counts;
+        let [x, y] = counts(&app);
+        wheel_at(&ctx, &mut app, "Rows", Line, 0.5);
+        wheel_at(&ctx, &mut app, "Columns", Line, 0.5);
+        assert_eq!(counts(&app), [x, y]);
+        wheel_at(&ctx, &mut app, "Columns", Line, 0.5);
+        wheel_at(&ctx, &mut app, "Rows", Line, -1.0);
+        assert_eq!(counts(&app), [x + 1, y - 1]);
+        let lock = nodes(&ctx, &mut app).into_iter().find(|(_, n)| n.label() == Some("Lock row and column counts")).unwrap().1;
+        click(&ctx, &mut app, &lock);
+        wheel_at(&ctx, &mut app, "Rows", Line, 100.0);
+        let max = MAX_ARRAY_INSTANCES.isqrt();
+        assert_eq!(counts(&app), [max; 2]);
+        assert_eq!(app.s.selection.len(), (max * max) as usize);
+        wheel_at(&ctx, &mut app, "Columns", Line, -100.0);
+        assert_eq!(counts(&app), [1; 2]);
+        let stage = app.stage_cache.canvas.center();
+        let pan = app.view.pan;
+        frame(&ctx, &mut app, vec![Event::PointerMoved(stage)]);
+        assert_eq!(app.view.pan, pan, "wheel tail reached the Stage");
+        // Scrolling elsewhere must still bring the bottom actions into reach.
+        let cancel = commit_control(&ctx, &mut app, "Cancel");
+        click(&ctx, &mut app, &cancel);
+        assert!(!app.s.array_preview_active());
     }
 
     #[test]
@@ -5030,5 +5519,49 @@ mod tests {
         assert!(app.s.doc == doc && app.s.selection == selection && !app.s.in_gesture());
         assert_eq!(app.s.history_len(), steps);
         assert_eq!(app.array_panel.mode(), None);
+    }
+
+    #[test]
+    fn single_escape_cancels_array_preview_after_clicking_error_text() {
+        let (mut app, ctx) = linear_app();
+        let (doc, selection, steps) = (app.s.doc.clone(), app.s.selection.clone(), app.s.history_len());
+        app.array_panel.select_mode(&mut app.s, Some(Mode::Linear));
+        assert!(app.s.array_preview_active());
+        let err = "Array preview diagnostic text";
+        app.array_panel.error = Some(err.into());
+
+        // Draw tall enough that the bottom error text is visible without scrolling.
+        let tall = |app: &mut App, events: Vec<Event>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1400.0))),
+                events,
+                ..Default::default()
+            };
+            <App as eframe::App>::raw_input_hook(app, &ctx, &mut input);
+            let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
+        };
+        tall(&mut app, vec![]);
+        let shown = tall(&mut app, vec![]);
+        let err_node = shown
+            .iter()
+            .find(|(_, n)| !n.is_hidden() && n.role() == Role::Label && n.value() == Some(err))
+            .map(|(_, n)| n.clone())
+            .expect("Array error text");
+        let rect = err_node.bounds().unwrap();
+        let pos = egui::pos2(((rect.x0 + rect.x1) / 2.0) as f32, ((rect.y0 + rect.y1) / 2.0) as f32);
+        tall(&mut app, vec![Event::PointerMoved(pos)]);
+        tall(&mut app, vec![Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        tall(&mut app, vec![Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        tall(&mut app, vec![]);
+        assert!(ctx.text_edit_focused(), "clicked error text holds read-only focus");
+        assert!(!crate::interface::editing_text(&ctx), "error text does not count as an editable field");
+
+        // One Escape press cancels the preview immediately.
+        tall(&mut app, vec![key(Key::Escape, true), key(Key::Escape, false)]);
+        assert!(!app.s.array_preview_active(), "single Escape cancelled Array preview");
+        assert!(app.s.doc == doc && app.s.selection == selection && !app.s.in_gesture());
+        assert_eq!(app.s.history_len(), steps);
     }
 }

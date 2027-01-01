@@ -1,6 +1,7 @@
 //! The AniCraft shell: view state plus the frame loop. Document changes go through
 //! `Session::execute`, so everything here is also reachable headless.
 
+use crate::interface::EditorUi as _;
 use crate::a11y::Named;
 use crate::theme::{self, T};
 use crate::{autosave, dialogs, keymap, menus, motion_editor, panels, pathtools, platform, prefs, stage, timeline};
@@ -200,6 +201,8 @@ pub struct TextEditing {
     pub pending: Option<anicraft_engine::doc::CharStyle>,
     /// Styled text being pasted this frame (copied from this editor).
     pub paste: Option<crate::rich_edit::StyledClip>,
+    /// Pre-gesture snapshot of style state for live Properties number edits, restored on Escape.
+    pub style_snapshot: Option<crate::rich_edit::StyleSnapshot>,
     /// Focus the field on its next frame.
     pub focus: bool,
 }
@@ -242,6 +245,8 @@ impl StageView {
 pub struct ZoomDraft {
     pub text: String,
     pub edited: bool,
+    /// Select the whole text in the next pass: the bare number that replaced the shown percentage as focus arrived.
+    pub select: bool,
 }
 
 /// In-progress pointer gesture on the stage.
@@ -417,6 +422,19 @@ impl PolyStarOptions {
     pub fn params(&self) -> serde_json::Value {
         serde_json::json!({"shape": if self.star { "star" } else { "polygon" }, "sides": self.sides.clamp(3, 32), "point_size": self.point_size.clamp(0.0, 1.0)})
     }
+}
+
+/// Which viewport and control opened the current live panel gesture, so switching to another
+/// field commits the previous one first and floating windows keep their own gestures open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LiveGesture {
+    pub viewport: egui::ViewportId,
+    /// `(widget_id, is_prefix_scrub)` for fields that track their own revertible gesture.
+    pub widget: Option<(egui::Id, bool)>,
+    /// `(state, revision, scene)` right after a revertible field's own last change, plus the
+    /// playhead frame when the gesture opened (`None` once the playhead moves during playback, so
+    /// mid-drag updates keep the gesture open without pulling the playhead back).
+    pub state: Option<(anicraft_engine::StateId, u64, usize, Option<u32>)>,
 }
 
 pub struct App {
@@ -620,6 +638,9 @@ pub struct App {
     pub motion_drag: Option<anicraft_engine::geom::Path>,
     /// Selected frames on the timeline, and the drag on the frame grid.
     pub frame_sel: Option<timeline::FrameSel>,
+    pub(crate) stagger: Option<crate::stagger_ui::Draft>,
+    pub(crate) restored_stagger: Option<anicraft_engine::StateId>,
+    pub(crate) stagger_undo: std::collections::BTreeMap<anicraft_engine::StateId, crate::stagger_ui::UndoSelection>,
     pub tl_drag: timeline::TlDrag,
     /// The layer being dragged by its name to another place in the stack (#407).
     pub tl_layer_drag: Option<timeline::LayerDrag>,
@@ -636,6 +657,12 @@ pub struct App {
     pub array_panel: crate::array_panel::State,
     /// The dock's view state: a tab being dragged, where groups were drawn.
     pub dock_view: crate::dock_ui::DockView,
+    /// The viewport currently drawing panels (`ROOT` unless inside a floating OS window).
+    pub(crate) drawing_viewport: egui::ViewportId,
+    /// The owner of the currently open live panel gesture, if any.
+    pub(crate) live_gesture: Option<LiveGesture>,
+    /// Floating OS viewports drawn this frame and whether each still holds pointer/focus for a gesture.
+    pub(crate) floating_gesture_active: Vec<(egui::ViewportId, bool)>,
     /// Window › Hide Panels (F4): the arrangement to bring back, while every panel is hidden.
     pub hidden_panels: Option<crate::dock::Layout>,
     /// Window › Workspace › Manage Workspaces… (ADR 0087).
@@ -683,6 +710,8 @@ pub struct App {
     pub publish: crate::publish_panel::PublishState,
     /// File › Import › Import Video while its window is open (ADR 0116).
     pub video_import: Option<crate::video_import::VideoImport>,
+    /// An image sequence being read, with its progress window (P-037).
+    pub sequence_import: Option<crate::sequence_import::SequenceImport>,
     /// The reference videos' pictures for the stage: decoded on demand, within a memory budget.
     pub video: anicraft_engine::video::Cache,
     /// Why a reference video can't be shown, as last said in the status bar (said once).
@@ -706,12 +735,15 @@ pub struct App {
     /// Saved paths to reopen after a surface stall. Recovery copies are already flushed.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) reopen_after_surface_stall: Option<Vec<PathBuf>>,
-    /// The file dialog a command asked for (command, parameter, title, file name), shown at the
-    /// end of the frame, and the open dialog's answer to come.
+    /// The file dialog a command asked for (command, parameter, title, file name), shown once
+    /// open menus have closed and painted a clean frame, and the open dialog's answer to come.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) file_request: Option<(&'static str, &'static str, String, String)>,
+    /// Clean frames still to paint before opening a blocking system file picker.
     #[cfg(not(target_arch = "wasm32"))]
-    file_dialog: Option<(&'static str, &'static str, platform::FileAnswer)>,
+    file_request_wait: u8,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) file_dialog: Option<(&'static str, &'static str, platform::FileAnswer)>,
     pub prefs: prefs::Prefs,
     saved_tool_faces: crate::tool_flyouts::Faces,
     pub show_prefs: bool,
@@ -881,6 +913,7 @@ impl App {
 
     /// The app on an egui context (the window's, or a headless one in tests).
     pub fn with_context(ctx: &egui::Context, session: Session, shot: Option<PathBuf>) -> App {
+        crate::interface::install(ctx);
         theme::apply(ctx);
         platform::pointer_feel(ctx);
         let shot_mode = shot.is_some();
@@ -1021,6 +1054,9 @@ impl App {
             motion_anchors: Vec::new(),
             motion_drag: None,
             frame_sel: None,
+            stagger: None,
+            restored_stagger: None,
+            stagger_undo: Default::default(),
             tl_drag: timeline::TlDrag::None,
             tl_layer_drag: None,
             tl_parent_drag: None,
@@ -1029,6 +1065,9 @@ impl App {
             dock: prefs.workspaces.layout(),
             array_panel: Default::default(),
             dock_view: Default::default(),
+            drawing_viewport: egui::ViewportId::ROOT,
+            live_gesture: None,
+            floating_gesture_active: Vec::new(),
             manage_workspaces: Default::default(),
             me_prop: anicraft_engine::doc::Property::X,
             me_key: None,
@@ -1052,6 +1091,7 @@ impl App {
             find: Default::default(),
             publish: Default::default(),
             video_import: None,
+            sequence_import: None,
             video: Default::default(),
             video_failed: None,
             explorer: Default::default(),
@@ -1067,6 +1107,8 @@ impl App {
             reopen_after_surface_stall: None,
             #[cfg(not(target_arch = "wasm32"))]
             file_request: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            file_request_wait: 0,
             #[cfg(not(target_arch = "wasm32"))]
             file_dialog: None,
             saved_tool_faces: prefs.tool_faces.clone(),
@@ -1127,6 +1169,7 @@ impl App {
             app.themes = crate::theme_file::Library::scan(dir);
         }
         app.apply_prefs(ctx);
+        crate::interface::before_input(ctx, app.prefs.ui_scale);
         crate::brushtool::restore(&mut app);
         app.decode_sounds();
         app.status_ok(tr!("Welcome to AniCraft. Press Enter to play the sample animation."));
@@ -1195,7 +1238,22 @@ impl App {
         Some(v)
     }
 
+    /// Local and live commands must leave the Timeline selection at the same history state.
+    pub(crate) fn execute_with_frame_selection(&mut self, id: &str, params: &Value) -> anicraft_engine::Result<Value> {
+        let navigating = matches!(id, "edit.undo" | "edit.redo");
+        let history = (navigating || self.restored_stagger.is_some()).then(|| crate::stagger_ui::HistoryNavigation::capture(self));
+        let state = self.s.state;
+        let value = self.s.execute(id, params)?;
+        if let Some(history) = history
+            && (navigating || self.s.state != state || matches!(id, "scene.select" | "scene.prev" | "scene.next" | "symbol.edit" | "symbol.exit"))
+        {
+            history.finish(self, id == "edit.undo");
+        }
+        Ok(value)
+    }
+
     pub fn run(&mut self, id: &str, params: Value) -> Option<Value> {
+        if self.stagger.is_some() { return None; }
         if self.s.array_preview_active() && let Some(redo) = crate::array_panel::history_action(id) {
             return crate::array_panel::history_command(self, redo);
         }
@@ -1205,7 +1263,7 @@ impl App {
         // Strokes still on their way in are painted first: commands run in the order they
         // were asked for (ADR 0129).
         crate::ink::flush(self);
-        let result = self.s.execute(id, &params);
+        let result = self.execute_with_frame_selection(id, &params);
         if platform::WEB && id.starts_with("file.") {
             // In a browser, what a save or an export wrote is in memory: hand it to the
             // browser as downloads (ADR 0036).
@@ -1246,6 +1304,25 @@ impl App {
                 None
             }
         }
+    }
+
+    /// An explicit frame selection replaces any rectangle restored by Stagger Undo.
+    pub(crate) fn set_frame_selection(&mut self, selection: Option<timeline::FrameSel>) {
+        self.frame_sel = selection;
+        self.restored_stagger = None;
+    }
+
+    pub(crate) fn travel_history(&mut self, target: usize) -> anicraft_engine::Result<Value> {
+        if self.stagger.is_some() {
+            return Ok(json!({"steps": 0, "position": self.s.history_len()}));
+        }
+        let position = self.s.history_len();
+        let history = crate::stagger_ui::HistoryNavigation::capture(self);
+        let result = self.s.travel_to(target)?;
+        if result["steps"].as_u64().unwrap_or(0) != 0 {
+            history.finish(self, target <= position);
+        }
+        Ok(result)
     }
 
     /// Something the system asked of the app outside its windows (ADR 0062): documents open as
@@ -1531,6 +1608,10 @@ impl App {
         }
         if p.ui_scale != self.prefs.ui_scale {
             p.commit_scale();
+        }
+        if p.stage_renderer != self.prefs.stage_renderer {
+            // The session's freeze mark follows the stage it runs (#1166).
+            crate::startup::stage_changed(crate::gpu_stage::wanted(p.stage_renderer) == prefs::StageRenderer::Gpu && crate::gpu_stage::AVAILABLE);
         }
         self.prefs = p;
         self.apply_prefs(ctx);
@@ -1875,6 +1956,16 @@ impl App {
                 } else {
                     crate::publish_panel::publish_now(self);
                 }
+            }
+            Some("publishvideo") => {
+                // Publish Settings with the video on as an MP4 and encoder settings set (#752):
+                // quality, a bitrate limit, keyframes and the H.264 profile chosen, colour detail automatic.
+                let dir = std::env::temp_dir().join("anicraft-publish-shot");
+                let _ = std::fs::create_dir_all(&dir);
+                self.s.path = Some(dir.join("walk.anicraft"));
+                self.run("publish.settings_set", json!({"format": "video", "enabled": true, "output": "{name}.mp4", "crf": 21, "max_bitrate": 8000, "keyframe_interval": 48, "h264_profile": "high"}));
+                self.publish.selected = anicraft_engine::doc::publish::PublishFormat::Video;
+                crate::publish_panel::open(self);
             }
             Some("publishanim") => {
                 // Publish Settings with the animated PNG on (ADR 0063): played three times,
@@ -3157,6 +3248,20 @@ impl App {
                 self.run("paint.pick", json!({"x": 640, "y": 40}));
                 self.tool = Tool::Eyedropper;
             }
+            Some("staggerframes") => {
+                self.start = None;
+                self.dock.bottom.size = Some(342.0);
+                let ids: Vec<_> = self.s.timeline().layers.iter()
+                    .filter(|l| l.kind != anicraft_engine::doc::LayerKind::Folder).take(4).map(|l| l.id).collect();
+                if let (Some(a), Some(b)) = (ids.first(), ids.last()) {
+                    self.run("timeline.goto", json!({"frame": 8}));
+                    self.frame_sel = Some(timeline::FrameSel { anchor: (*a, 5), head: (*b, 14) });
+                    crate::stagger_ui::open(self);
+                    if let Some(draft) = &mut self.stagger {
+                        draft.set_review_interval();
+                    }
+                }
+            }
             Some("frames") => {
                 // Frames 8–20 selected on the top three layers, with a keyframe drag in progress:
                 // 6 frames later and one layer down.
@@ -3851,17 +3956,17 @@ impl App {
 
     /// Any modal (prompt, confirmation, close guard) is open: global shortcuts pause.
     pub fn modal_open(&self) -> bool {
-        self.array_quit_pending || self.array_panel.timeline_modal_open() || self.document_modal_open()
+        self.stagger.is_some() || self.array_quit_pending || self.array_panel.timeline_modal_open() || self.document_modal_open()
     }
 
     pub(crate) fn document_modal_open(&self) -> bool {
-        self.prompt.is_some() || self.convert.is_some() || self.new_symbol.is_some() || self.shape_dialog.is_some() || self.trace.is_some() || self.doc_settings.is_some() || self.audio_keys.is_some() || self.confirm.is_some() || self.tabs.asking() || self.plugin_dialog.is_some() || self.templates.save.is_some() || self.video_import.is_some()
+        self.prompt.is_some() || self.convert.is_some() || self.new_symbol.is_some() || self.shape_dialog.is_some() || self.trace.is_some() || self.doc_settings.is_some() || self.audio_keys.is_some() || self.confirm.is_some() || self.tabs.asking() || self.plugin_dialog.is_some() || self.templates.save.is_some() || self.video_import.is_some() || self.sequence_import.is_some()
     }
 
     /// The single entry point for user-initiated commands: asks first when the engine says the
     /// command needs confirmation (ADR 0004), otherwise runs it.
     pub fn request(&mut self, id: &str, mut params: Value) {
-        if crate::array_panel::blocked_command(self, id) {
+        if self.stagger.is_some() || crate::array_panel::blocked_command(self, id) {
             return;
         }
         // A saved command from a file goes into the user's commands folder (ADR 0097).
@@ -3906,7 +4011,7 @@ impl App {
 
     /// [`App::perform`] on the document being edited, whatever the command.
     pub(crate) fn perform_here(&mut self, id: &str, params: Value) -> Option<Value> {
-        if crate::array_panel::blocked_command(self, id) {
+        if self.stagger.is_some() || crate::array_panel::blocked_command(self, id) {
             return None;
         }
         if id == "file.publish" {
@@ -4059,6 +4164,23 @@ impl App {
                 if let Some(note) = v["note"].as_str() {
                     said.push(' ');
                     said.push_str(&crate::i18n::t_dyn(note));
+                }
+                self.status_ok(said);
+            }
+            "file.import_image_sequence" => {
+                // From the start screen's menus: the document with the new layer is what to see.
+                self.start = None;
+                let n = v["frames"].as_u64().unwrap_or(0);
+                let from = v["from"].as_u64().unwrap_or(0) + 1;
+                let mut said = trn!("{n} picture is on a new layer from frame {from}. {undo} to undo.", "{n} pictures are on a new layer from frame {from}. {undo} to undo.", n, from = from, undo = self.undo_key());
+                let missing = v["missing"].as_u64().unwrap_or(0);
+                if missing > 0 {
+                    said.push(' ');
+                    said.push_str(&trn!("{n} number is missing from the sequence.", "{n} numbers are missing from the sequence.", missing));
+                }
+                if v["truncated"] == true {
+                    said.push(' ');
+                    said.push_str(tr!("The sequence was longer than one import takes: the rest was left out."));
                 }
                 self.status_ok(said);
             }
@@ -4221,7 +4343,11 @@ impl App {
     /// Invokes a command from a menu, shortcut, palette or context menu, asking for a path or
     /// name first when it needs one.
     pub fn invoke(&mut self, id: &'static str) {
-        if crate::array_panel::blocked_command(self, id) {
+        if id == crate::stagger_ui::COMMAND {
+            crate::stagger_ui::open(self);
+            return;
+        }
+        if self.stagger.is_some() || crate::array_panel::blocked_command(self, id) {
             return;
         }
         if id == "file.import" && !crate::menus::enabled(self, id) {
@@ -4454,7 +4580,7 @@ impl App {
             "file.export_webp" => Some((tr_noop!("Export animated WebP (lossless, transparent)"), "path", "animation.webp".to_string())),
             "file.export_svg" => Some((tr_noop!("Export frame as SVG"), "path", format!("frame_{:04}.svg", self.s.frame + 1))),
             "file.export_sprite_sheet" => Some((tr_noop!("Export sprite sheet (PNG + JSON frame map)"), "path", "sprites.png".to_string())),
-            "file.export_video" => Some((tr_noop!("Export video (.webm or .mp4, made with your ffmpeg)"), "path", "animation.webm".to_string())),
+            "file.export_video" => Some((tr_noop!("Export video (.mp4, or .webm made with your ffmpeg)"), "path", "animation.mp4".to_string())),
             "file.export_lottie" => Some((tr_noop!("Export Lottie animation (JSON, for web and apps)"), "path", "animation.json".to_string())),
             "file.export_html" => Some((tr_noop!("Export HTML canvas (one web page)"), "path", "movie.html".to_string())),
             "file.export_audio" => Some((tr_noop!("Export audio (the movie's soundtrack as a WAV)"), "path", "soundtrack.wav".to_string())),
@@ -4463,6 +4589,7 @@ impl App {
             // A video, read by the ffmpeg on this computer (ADR 0116); or another file for the
             // active layer's reference video.
             "file.import_video" => Some((tr_noop!("Import video (frames in the document, or a reference layer for tracing)"), "path", "video.mp4".to_string())),
+            "file.import_image_sequence" => Some((tr_noop!("Import image sequence (pick any one picture of the numbered run)"), "path", "frame0001.png".to_string())),
             "layer.set_video" => Some((tr_noop!("Relink the reference video (choose the video file)"), "path", "video.mp4".to_string())),
             "plugin.install" => Some((tr_noop!("Install plug-in (.wasm file)"), "path", "plugin.wasm".to_string())),
             // Saved commands (ADR 0097): run a file, or copy one into your commands.
@@ -4491,12 +4618,14 @@ impl App {
                 return;
             }
             if is_file && self.prefs.native_dialogs && self.shot.is_none() && !platform::WEB {
-                // The platform's own dialog, shown at the end of the frame (it needs the
-                // window); the answer runs the command in a later frame. One at a time.
+                // The platform's own dialog, shown once any open menu has closed and painted a
+                // clean frame (it needs the window); the answer runs the command in a later frame.
+                // One at a time.
                 self.playing = false;
                 #[cfg(not(target_arch = "wasm32"))]
-                if self.file_dialog.is_none() {
+                if !self.file_dialog_open() {
                     self.file_request = Some((id, key, crate::i18n::t(title).to_string(), text));
+                    self.file_request_wait = 1;
                 }
                 return;
             }
@@ -4613,6 +4742,7 @@ impl App {
     }
 
     pub fn toggle_play(&mut self) {
+        if self.stagger.is_some() { return; }
         if crate::array_panel::blocked(self) {
             return;
         }
@@ -4632,7 +4762,7 @@ impl App {
     /// Starts the sound from the playhead, or stops it; the playhead follows the sound's clock
     /// while it plays.
     fn start_sound(&mut self) {
-        self.audio_clock = self.playing && self.shot.is_none() && self.sound.play(&self.s.doc, self.s.state, self.movie_frame());
+        self.audio_clock = self.playing && self.shot.is_none() && self.sound.play(&self.s.doc, self.s.state, self.s.scene, self.movie_frame());
         if !self.playing {
             self.sound.stop();
         }
@@ -4665,7 +4795,7 @@ impl App {
     fn scrub_sound(&mut self) {
         let here = (self.s.scene, self.s.frame);
         if !self.playing && self.shot.is_none() && self.prefs.audio_scrubbing && self.heard.is_some_and(|h| h != here) {
-            self.sound.scrub(&self.s.doc, self.s.state, self.movie_frame());
+            self.sound.scrub(&self.s.doc, self.s.state, self.s.scene, self.movie_frame());
         }
         self.heard = Some(here);
     }
@@ -4682,7 +4812,7 @@ impl App {
         if self.audio_clock {
             // Picture follows sound: the frame is wherever the sound has got to (edits made
             // while playing are heard at once).
-            self.sound.sync(&self.s.doc, self.s.state);
+            self.sound.sync(&self.s.doc, self.s.state, self.s.scene);
             if let Some(mf) = self.sound.frame(self.s.doc.stage.fps) {
                 let local = mf.saturating_sub(self.s.doc.scene_start(self.s.scene));
                 if local >= n {
@@ -4691,7 +4821,7 @@ impl App {
                     if self.looping {
                         self.s.set_frame(0);
                         let mf = self.movie_frame();
-                        self.sound.wrap(&self.s.doc, self.s.state, mf);
+                        self.sound.wrap(&self.s.doc, self.s.state, self.s.scene, mf);
                     } else {
                         self.s.set_frame(n.saturating_sub(1));
                         self.playing = false;
@@ -4815,9 +4945,43 @@ impl App {
         // Who has the keyboard (ADR 0022): nothing focused, or the stage or timeline, gets every
         // shortcut. A focused control (button, checkbox, menu) keeps Enter, Space and the arrows
         // for itself (press, move to the next control) but the other shortcuts still work. A
-        // text field keeps every key.
+        // text field keeps every key, except Find Next and Find Previous from the Find and
+        // Replace fields themselves: stepping through the results from there is the point of
+        // those keys (#1094), and they type nothing into the field. From any other field they
+        // stay blocked, so stepping never navigates away from an uncommitted edit (a stage
+        // text draft, say) and leaves it to commit against the new selection. (Not while the
+        // palette, an Array preview or the Test Movie window has the keyboard either: those
+        // keep their keys as below.)
         let keys = crate::a11y::keyboard(ctx);
         if keys == crate::a11y::Keyboard::Text || self.palette.is_some() {
+            if keys == crate::a11y::Keyboard::Text
+                && self.find.open
+                && self.find.in_field
+                && self.palette.is_none()
+                && !self.s.array_preview_active()
+                && !(self.test_movie.is_some() && crate::test_movie::has_keys(ctx))
+            {
+                let reserved = self.tool_flyout.reserved_shortcuts(ctx);
+                let find_step = ctx.input_mut(|i| {
+                    self.shortcuts
+                        .iter()
+                        // A binding that types (a plain letter, say) stays the field's.
+                        .filter(|(m, k, id)| {
+                            matches!(*id, "view.find_next" | "view.find_prev")
+                                && (m.ctrl
+                                    || m.command
+                                    || m.alt
+                                    || matches!(
+                                        k,
+                                        Key::F1 | Key::F2 | Key::F3 | Key::F4 | Key::F5 | Key::F6 | Key::F7 | Key::F8 | Key::F9 | Key::F10 | Key::F11 | Key::F12
+                                    ))
+                        })
+                        .find_map(|(m, k, id)| crate::tool_flyouts::consume_shortcut(i, *m, *k, &reserved).then_some(*id == "view.find_next"))
+                });
+                if let Some(forward) = find_step {
+                    crate::find_panel::step(self, forward);
+                }
+            }
             return;
         }
         // Array's controls keep the arrows and Delete. Only its local history can run here.
@@ -4873,9 +5037,13 @@ impl App {
         let (mut frame_step, mut layer_step, mut layer_extend) = (0i64, 0i64, 0i64);
         // Read popup focus before borrowing input mutably.
         let reserved = self.tool_flyout.reserved_shortcuts(ctx);
+        let read_only_text = crate::interface::read_only_text_focused(ctx);
         ctx.input_mut(|i| {
             for (m, k, id) in &self.shortcuts {
                 if stop_has_focus && !m.any() && matches!(k, Key::Delete | Key::Backspace) {
+                    continue;
+                }
+                if read_only_text && crate::interface::is_read_only_text_key(*m, *k) {
                     continue;
                 }
                 if crate::tool_flyouts::consume_shortcut(i, *m, *k, &reserved) {
@@ -4891,6 +5059,9 @@ impl App {
             // Space pans (held, `key_down`); its press must not "click" a focused stage.
             if surface_focused {
                 i.consume_key(Modifiers::NONE, Key::Space);
+            }
+            if read_only_text {
+                return;
             }
             // Screen pixels, as in Animate: a press moves less the further you zoom in.
             let step = if i.modifiers.shift { 10.0 } else { 1.0 } / self.view.zoom.max(1e-3);
@@ -4923,9 +5094,10 @@ impl App {
                     let layers = &self.s.timeline().layers;
                     if let (Some(a), Some(b)) = (layers.first(), layers.last()) {
                         let last = self.s.frame_count().saturating_sub(1);
-                        self.frame_sel = Some(timeline::FrameSel { anchor: (a.id, 0), head: (b.id, last) });
+                        self.set_frame_selection(Some(timeline::FrameSel { anchor: (a.id, 0), head: (b.id, last) }));
                         self.timeline_focus = true;
                         self.run("timeline.goto", json!({"frame": 0}));
+                        timeline::select_frame_art(self);
                     }
                 }
                 "view.hide_panels" => self.toggle_hide_panels(),
@@ -5037,26 +5209,31 @@ impl App {
         let mut submit = false;
         let mut cancel = false;
         let title = crate::i18n::t(p.title);
-        crate::windows::new(ctx, title).id(egui::Id::unique(("prompt", p.title))).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, -80.0]).show(ctx, |ui| {
-            ui.set_min_width(360.0);
-            let r = ui.add(egui::TextEdit::singleline(&mut p.text).desired_width(f32::INFINITY)).named(title);
-            if p.focus {
+        crate::windows::new(ctx, title)
+            .id(egui::Id::unique(("prompt", p.title)))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, -80.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(360.0);
                 // What the prompt offers (a name to change) is selected: typing replaces it.
-                crate::theme::focus_selected(ui, &r, &p.text);
-                p.focus = false;
-            }
-            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                submit = true;
-            }
-            ui.horizontal(|ui| {
-                if ui.button(tr!("OK")).clicked() {
+                let r = ui.add(crate::interface::Input::new(&mut p.text).desired_width(f32::INFINITY).name(title).focus_selected_once(p.focus));
+                p.focus &= !crate::interface::holds_focus(&r);
+                if p.focus && ui.is_sizing_pass() {
+                    ui.ctx().request_discard("focus the measured prompt before the next keystroke"); // i18n-exempt: egui debug reason
+                }
+                if crate::interface::entered(&r) {
                     submit = true;
                 }
-                if ui.button(tr!("Cancel")).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
-                    cancel = true;
-                }
+                ui.horizontal(|ui| {
+                    if ui.action(tr!("OK")).clicked() {
+                        submit = true;
+                    }
+                    if ui.action(tr!("Cancel")).clicked() || (!crate::interface::any_popup_open(ctx) && ui.input(|i| i.key_pressed(Key::Escape))) {
+                        cancel = true;
+                    }
+                });
             });
-        });
         if submit {
             if let Some(p) = self.prompt.take() {
                 // Window › Workspace › Save Workspace… is the shell's (ADR 0075).
@@ -5064,8 +5241,10 @@ impl App {
                     self.save_workspace(&p.text);
                     return;
                 }
-                // Through `request`, so opening over unsaved work or saving over a file asks first.
-                self.request(p.cmd, picker_params(p.cmd, p.key, &p.text));
+                // Through `apply_file_picker`, so a numbered image picked for Import to Stage or
+                // Import Image Sequence searches its folder first; everything else goes through
+                // `request` (opening over unsaved work or saving over a file asks first).
+                self.apply_file_picker(p.cmd, p.key, &p.text, ctx);
             }
         } else if cancel {
             self.prompt = None;
@@ -5080,17 +5259,17 @@ impl App {
             ui.add(egui::Image::new((app_mark(ctx).id(), egui::vec2(64.0, 64.0))));
             ui.heading(crate::platform::name());
             if nightly {
-                ui.label(tr!("Version {version}", version = env!("ANICRAFT_BUILT_VERSION")));
+                ui.caption(tr!("Version {version}", version = env!("ANICRAFT_BUILT_VERSION")));
                 let commit = env!("ANICRAFT_BUILD_SHA");
-                ui.label(tr!("Built from commit {commit}", commit = &commit[..12.min(commit.len())]));
-                ui.label(tr!("This preview build is managed by ArtCraft Launcher; its updates come from there."));
+                ui.caption(tr!("Built from commit {commit}", commit = &commit[..12.min(commit.len())]));
+                ui.caption(tr!("This preview build is managed by ArtCraft Launcher; its updates come from there."));
             } else {
-                ui.label(tr!("Version {version} · {stage}", version = env!("ANICRAFT_BUILT_VERSION"), stage = crate::i18n::t(RELEASE_STAGE)));
+                ui.caption(tr!("Version {version} · {stage}", version = env!("ANICRAFT_BUILT_VERSION"), stage = crate::i18n::t(RELEASE_STAGE)));
             }
-            ui.label(tr!("Open-source 2D vector animation studio, written in Rust."));
-            ui.label(trn!("{n} engine command — all available headless via anicraft-cli.", "{n} engine commands — all available headless via anicraft-cli.", commands().len()));
+            ui.caption(tr!("Open-source 2D vector animation studio, written in Rust."));
+            ui.caption(trn!("{n} engine command — all available headless via anicraft-cli.", "{n} engine commands — all available headless via anicraft-cli.", commands().len()));
             ui.colored_label(T.text_dim, "MIT OR Apache-2.0"); // i18n-exempt: licence identifiers
-            ui.label(theme::text(theme::Type::Caption, tr!("Typefaces: {fonts}", fonts = theme::font_summary())));
+            ui.caption(theme::text(theme::Type::Caption, tr!("Typefaces: {fonts}", fonts = theme::font_summary())));
         });
         crate::a11y::name_title_bar(&shown, title);
         self.show_about = open;
@@ -5116,24 +5295,24 @@ impl App {
         ];
         let mut opened: Option<Result<(), String>> = None;
         let shown = crate::windows::new(ctx, tr!("Project Files")).id(egui::Id::unique("files_window")).open(&mut open).collapsible(false).resizable(false).default_width(620.0).show(ctx, |ui| {
-            ui.label(theme::text(theme::Type::Label, tr!("Where AniCraft's documents and files are on this computer")));
+            ui.caption(theme::text(theme::Type::Label, tr!("Where AniCraft's documents and files are on this computer")));
             ui.add_space(4.0);
             egui::Grid::new("files").num_columns(3).spacing([10.0, 6.0]).striped(true).show(ui, |ui| {
                 for (label, path) in &entries {
-                    ui.label(theme::text(theme::Type::Body, *label).strong());
-                    ui.label(theme::text(theme::Type::Path, path.display().to_string()).color(if path.exists() { T.text } else { T.text_faint }));
-                    if ui.add_enabled(path.exists(), egui::Button::new(tr!("Open"))).named(&tr!("Open {label}", label = label)).clicked() {
+                    ui.caption(theme::text(theme::Type::Body, *label).strong());
+                    ui.selectable_caption(theme::Type::Path, path.display().to_string(), if path.exists() { crate::interface::TextTone::Normal } else { crate::interface::TextTone::Faint });
+                    if ui.add_enabled(path.exists(), crate::interface::Action::new(tr!("Open"))).named(&tr!("Open {label}", label = label)).clicked() {
                         opened = Some(open_in_system(path));
                     }
                     ui.end_row();
                 }
                 let doc = self.s.path.as_ref().map_or_else(|| tr!("not saved yet (File › Save)").to_string(), |p| p.display().to_string());
-                ui.label(theme::text(theme::Type::Body, tr!("Current document")).strong());
-                ui.label(theme::text(theme::Type::Path, doc));
+                ui.caption(theme::text(theme::Type::Body, tr!("Current document")).strong());
+                ui.selectable_caption(theme::Type::Path, doc, crate::interface::TextTone::Normal);
                 ui.end_row();
             });
             ui.add_space(4.0);
-            ui.label(theme::text(theme::Type::Caption, tr!("Saved documents and exports go where you type in the save box; a plain name lands in the folder AniCraft was started from.")));
+            ui.caption(theme::text(theme::Type::Caption, tr!("Saved documents and exports go where you type in the save box; a plain name lands in the folder AniCraft was started from.")));
         });
         crate::a11y::name_title_bar(&shown, tr!("Project Files"));
         match opened {
@@ -5286,11 +5465,15 @@ impl eframe::App for App {
     /// pressed and released over two frames before they begin, as a person's would be, then a
     /// scroll to the end of what it opened.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        crate::array_panel::isolate_count_wheel_residue(ctx, raw, self.stage_cache.canvas);
+        crate::interface::before_input(ctx, self.prefs.ui_scale);
+        if let Some(palette) = &mut self.palette {
+            palette.typed_return = crate::dialogs::return_carries_text(&raw.events);
+        }
         // Native focus loss does not send a click outside the menu.
         if raw.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))) {
             egui::Popup::close_all(ctx);
         }
-
         // Let the adapter publish pen pressure separately from actual touch input.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(tablet) = &mut self.tablet {
@@ -5336,6 +5519,10 @@ impl eframe::App for App {
         // Every open document (ADR 0112): unsaved work nobody decided about is kept for the
         // next start.
         let clean = self.allow_close || self.shot.is_some();
+        // A window closing to open again after a lost surface is not a clean end (ADR 0092): its
+        // session keeps the graphics marker (#1166).
+        #[cfg(not(target_arch = "wasm32"))]
+        let reopening = self.reopen_after_surface_stall.is_some();
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(files) = self.reopen_after_surface_stall.take() {
             crate::tabs::finish_graphics_checkpoints(self);
@@ -5354,6 +5541,14 @@ impl eframe::App for App {
         }
         #[cfg(not(target_arch = "wasm32"))]
         crate::remote::finish(self);
+        // Reaching this hook is an orderly end, whatever the unsaved work decided: the marker goes
+        // (#1166). A freeze, a crash or a kill never gets here, so it keeps the marker. A panic
+        // unwinding through the window does not disarm either (`panicking`). A reopen keeps it.
+        // On macOS a quit ends in this hook, so this is where that marker is removed.
+        #[cfg(not(target_arch = "wasm32"))]
+        if !reopening && !std::thread::panicking() {
+            crate::startup::disarm_session();
+        }
         // Last, and once: macOS has no code path after `run_native`, so a clean quit is finished
         // here. Elsewhere `main`'s return path calls the same hook, which by then is a no-op.
         #[cfg(not(target_arch = "wasm32"))]
@@ -5385,20 +5580,23 @@ impl eframe::App for App {
         }
     }
 
+    /// Work that must not wait for the window to be shown: an assistant's calls and the
+    /// autosave clock. eframe calls this before every frame, and on its own while the window
+    /// is covered, minimized or otherwise not painting but a repaint was asked for (#1096):
+    /// an agent's edit used to wait out its 60 seconds unapplied behind another window, and
+    /// a recovery copy that fell due then was never written. The frame repeats both calls,
+    /// so an edit made by hand is still autosaved from the frame that made it.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.background_tick(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         #[cfg(not(target_arch = "wasm32"))]
         if frame.wgpu_render_state().is_some() {
             crate::gpu_watch::check_device();
         }
-        // Stage work on the window's device is submitted only while this frame runs (ADR 0105).
-        let _in_frame = crate::gpu_stage::in_frame(ui.ctx());
         #[cfg(not(target_arch = "wasm32"))]
-        self.poll_file_dialog();
-        self.frame(ui);
-        // A few frames drawn: the window started (#207).
-        crate::startup::frame();
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some((id, key, title, name)) = self.file_request.take() {
+        if let Some((id, key, title, name)) = self.take_ready_file_request(ui.ctx()) {
             match platform::start_file_dialog(id, &title, &name, frame, ui.ctx().clone()) {
                 Some(answer) => self.file_dialog = Some((id, key, answer)),
                 // No blocking fallback: on macOS that is what crashed.
@@ -5406,6 +5604,17 @@ impl eframe::App for App {
                     self.status_err(crate::i18n::t(tr_noop!("The file dialog could not be shown")));
                 }
             }
+        }
+        // Stage work on the window's device is submitted only while this frame runs (ADR 0105).
+        let _in_frame = crate::gpu_stage::in_frame(ui.ctx());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_file_dialog(ui.ctx());
+        self.frame(ui);
+        // A few frames drawn: the window started (#207).
+        crate::startup::frame();
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.file_request.is_some() {
+            ui.ctx().request_repaint();
         }
         #[cfg(not(target_arch = "wasm32"))]
         crate::plugin_export_ui::start_browse(self, frame, ui.ctx());
@@ -5419,22 +5628,100 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// The work [`eframe::App::logic`] runs with or without a frame (#1096): waiting brush
+    /// strokes land, an assistant's calls run, and autosave keeps its clock.
+    pub(crate) fn background_tick(&mut self, ctx: &egui::Context) {
+        // While an update installs, editing pauses until the restart, an assistant's
+        // included: its calls stay queued, as they did when only frames polled them.
+        #[cfg(not(target_arch = "wasm32"))]
+        let paused = self.updates.installing();
+        #[cfg(target_arch = "wasm32")]
+        let paused = false;
+        if !paused {
+            let revision = self.s.revision;
+            // Strokes still on their way in land before an assistant's edit, as in a frame.
+            crate::ink::frame(self, ctx);
+            #[cfg(not(target_arch = "wasm32"))]
+            let ran = crate::remote::poll(self, ctx);
+            // Work that lands without a frame refreshes the graphics recovery
+            // snapshot a painted frame would have refreshed, so a device-loss handoff
+            // cannot put an older copy back over this work. A call that ran counts
+            // even when the revision stands still: saving under a new name moves
+            // the saved path and clears the unsaved state without an edit, and the
+            // snapshot must follow it to the new file.
+            #[cfg(not(target_arch = "wasm32"))]
+            if ran || self.s.revision != revision {
+                crate::gpu_watch::prepare_paint(self);
+            }
+        }
+        autosave::tick(self, ctx);
+    }
+
     /// Shows `p` on the stage while the pointer rests on its swatch (#436): set each frame by
     /// the picker it is in, dropped the first frame nobody sets it. Never an edit.
     pub(crate) fn preview_paint(&mut self, p: anicraft_engine::paint_preview::PaintPreview) {
         self.paint_preview_next = Some(p);
     }
 
-    /// The file dialog's answer, once given, runs its command (through `request`: it may ask first).
+    /// Takes a pending native file-dialog request once any open popup menu has closed and one
+    /// clean frame has painted and presented, so a blocking OS file picker never leaves File ›
+    /// Import painted on screen behind it.
     #[cfg(not(target_arch = "wasm32"))]
-    fn poll_file_dialog(&mut self) {
+    pub(crate) fn take_ready_file_request(&mut self, ctx: &egui::Context) -> Option<(&'static str, &'static str, String, String)> {
+        if self.file_request.is_none() {
+            self.file_request_wait = 0;
+            return None;
+        }
+        if egui::Popup::is_any_open(ctx) {
+            egui::Popup::close_all(ctx);
+            self.file_request_wait = 0;
+            ctx.request_repaint();
+            return None;
+        }
+        if self.file_request_wait > 0 {
+            self.file_request_wait -= 1;
+            ctx.request_repaint();
+            return None;
+        }
+        self.file_request.take()
+    }
+
+    /// Runs a command whose file came from the person's own file picker (native picker or built-in
+    /// prompt). A numbered raster image picked for Import to Stage or Import Image Sequence
+    /// searches its folder on a thread first (not on the web build); everything else runs through
+    /// [`App::request`].
+    pub(crate) fn apply_file_picker(&mut self, id: &str, key: &str, value: &str, ctx: &egui::Context) {
+        let params = picker_params(id, key, value);
+        let path = std::path::Path::new(value);
+        if !platform::WEB
+            && key == "path"
+            && matches!(id, "file.import" | "file.import_image_sequence")
+            && anicraft_engine::is_image(path)
+            && anicraft_engine::cmds_sequence::has_number(path)
+            && self.stagger.is_none()
+            && !crate::array_panel::blocked_command(self, id)
+        {
+            let origin = if id == "file.import" {
+                crate::sequence_import::Origin::ImportToStage(params)
+            } else {
+                crate::sequence_import::Origin::Sequence
+            };
+            crate::sequence_import::start(self, ctx, path.to_path_buf(), origin);
+            return;
+        }
+        self.request(id, params);
+    }
+
+    /// The file dialog's answer, once given, runs its command (through `apply_file_picker`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn poll_file_dialog(&mut self, ctx: &egui::Context) {
         if let Some((id, key, answer)) = &self.file_dialog {
             match answer.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Ok(Some(path)) => {
                     let (id, key) = (*id, *key);
                     self.file_dialog = None;
-                    self.request(id, picker_params(id, key, &path.to_string_lossy()));
+                    self.apply_file_picker(id, key, &path.to_string_lossy(), ctx);
                 }
                 Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => self.file_dialog = None,
             }
@@ -5474,7 +5761,7 @@ impl App {
         crate::remote::poll(self, &ctx);
         self.poll_font_scan(&ctx);
         self.follow_system_look(&ctx);
-        if let Some(p) = platform::picked_file() {
+        if self.stagger.is_none() && let Some(p) = platform::picked_file() {
             self.open_picked(p);
         }
         // Documents the system handed over while running (macOS: Finder, the Dock; ADR 0062).
@@ -5503,13 +5790,16 @@ impl App {
         }
         self.view.sync_display_scale(ctx.pixels_per_point());
         self.press_scripted_key(&ctx);
+        self.menu_keys.release_title(&ctx);
         let cancel_tools = self.modal_open() || self.s.array_preview_active() || self.dock_view.drag.is_some() || !self.panel_visible(crate::dock::Panel::Tools);
         self.tool_flyout.prepare(&ctx, cancel_tools);
         if !self.tool_flyout.dismissed_here(&ctx) {
             crate::array_panel::escape(self, &ctx);
+            crate::stagger_ui::escape(self, &ctx);
         }
         // The colour pickers show the document's swatches (ADR 0078).
         crate::swatches_panel::publish_to_pickers(&ctx, self);
+        crate::stagger_ui::upkeep(self);
         self.handle_shortcuts(&ctx);
         timeline::announce(self, &ctx);
         // Switching away from a path tool keeps its work: a Pen path in progress is finished.
@@ -5571,7 +5861,10 @@ impl App {
 
         let bar = |fill| egui::Frame::NONE.fill(fill).inner_margin(egui::Margin::symmetric(8, 2));
         crate::drop::begin_frame(self);
-        let menu = egui::Panel::top("menu_bar").frame(bar(T.chrome)).show(ui, |ui| menus::bar(self, ui));
+        let menu = egui::Panel::top("menu_bar").frame(bar(T.chrome)).show(ui, |ui| {
+            if self.stagger.is_some() { ui.disable(); }
+            menus::bar(self, ui);
+        });
         // Floating windows stay below the menu bar (crate::windows).
         crate::windows::set_work_area(&ctx, menu.response.rect.max.y);
         let tab_actions = if self.start.is_some() {
@@ -5589,7 +5882,12 @@ impl App {
         // A native close on a clean document can become a guarded close after this pass's edits.
         if native_close && !close_guarded && !self.allow_close {
             crate::ink::flush(self);
-            self.guard_native_close(&ctx);
+            // Nothing holds the close back: it is accepted, and recorded as such so the session
+            // ends cleanly without relying on `run_native` returning (macOS does not). This is the
+            // last check of the frame, so a document made dirty earlier in it is still guarded.
+            if !self.guard_native_close(&ctx) {
+                self.allow_close = true;
+            }
         }
         if self.tabs.quitting() {
             // Take the dirty-tab snapshot only after the pass's document edits.
@@ -5641,6 +5939,7 @@ impl App {
         crate::brush_panel::show(self, &ctx);
         crate::publish_panel::show(self, &ctx);
         crate::video_import::window(self, &ctx);
+        crate::sequence_import::window(self, &ctx);
         crate::test_movie::show(self, &ctx);
         crate::envelope::show(self, &ctx);
         crate::ease_editor::show(self, &ctx);
@@ -5655,9 +5954,7 @@ impl App {
         // Close a coalesced edit (property drags) once nothing is being dragged or typed.
         // Array, plug-ins and Convert Audio to Keyframes keep their preview open until an
         // explicit exit.
-        if self.s.in_gesture() && !self.s.array_preview_active() && self.plugin_dialog.is_none() && self.audio_keys.is_none() && self.drag == Drag::None && !ctx.egui_is_using_pointer() && ctx.memory(|m| m.focused().is_none()) {
-            self.s.end_gesture();
-        }
+        self.finish_live_gesture(&ctx);
 
         // A changed arrangement of the panels, into the preferences (ADR 0075).
         crate::dock_ui::save_when_settled(self, &ctx);
@@ -5688,6 +5985,41 @@ impl App {
         if self.s.revision != self.last_revision {
             self.last_revision = self.s.revision;
             ctx.request_repaint();
+        }
+    }
+
+    /// Whether the current viewport still holds a pointer drag or focused edit for a live gesture.
+    pub(crate) fn gesture_active_in(ctx: &egui::Context) -> bool {
+        let window_focused = ctx.viewport_id() == egui::ViewportId::ROOT
+            || ctx.input(|i| i.focused && i.viewport().focused.unwrap_or(true));
+        ctx.egui_is_using_pointer()
+            || (window_focused && ctx.memory(|m| m.focused().is_some()) && !crate::interface::number_committed(ctx))
+    }
+
+    fn viewport_gesture_active(&self, ctx: &egui::Context, viewport: egui::ViewportId) -> bool {
+        if viewport == ctx.viewport_id() {
+            Self::gesture_active_in(ctx)
+        } else {
+            self.floating_gesture_active.iter().any(|(vp, active)| *vp == viewport && *active)
+        }
+    }
+
+    /// Closes an open panel gesture once its viewport is no longer dragging or editing a field.
+    pub(crate) fn finish_live_gesture(&mut self, ctx: &egui::Context) {
+        if !self.s.in_gesture() {
+            self.live_gesture = None;
+            return;
+        }
+        if self.s.array_preview_active() || self.plugin_dialog.is_some() || self.audio_keys.is_some() || self.drag != Drag::None {
+            return;
+        }
+        let active = match self.live_gesture {
+            Some(g) => self.viewport_gesture_active(ctx, g.viewport),
+            None => Self::gesture_active_in(ctx) || self.floating_gesture_active.iter().any(|(_, active)| *active),
+        };
+        if !active {
+            self.s.end_gesture();
+            self.live_gesture = None;
         }
     }
 }
@@ -5794,6 +6126,48 @@ mod clipboard_key_tests {
         RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, 940.0))), events, ..Default::default() }
     }
 
+    #[test]
+    fn rename_from_the_palette_accepts_the_first_keystroke_after_layout() {
+        use eframe::App as _;
+
+        for replace in [false, true] {
+            let (ctx, mut app) = app();
+            let send = |app: &mut App, events| {
+                let mut raw = input(Modifiers::NONE, events);
+                app.raw_input_hook(&ctx, &mut raw);
+                frame(&ctx, app, raw);
+            };
+            let enter = |pressed| Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+            for _ in 0..3 {
+                send(&mut app, vec![]);
+            }
+            app.palette = Some(crate::dialogs::Palette::default());
+            for _ in 0..4 {
+                send(&mut app, vec![]);
+            }
+            send(&mut app, vec![Event::Text("Rename Layer".into())]);
+            for _ in 0..2 {
+                send(&mut app, vec![]);
+            }
+            send(&mut app, vec![enter(true), enter(false)]);
+            let prompt = app.prompt.as_ref().expect("the palette opened a prompt");
+            assert_eq!(prompt.cmd, "layer.rename");
+            let original = prompt.text.clone();
+
+            // The window first runs on the following frame. Its sizing pass must not
+            // cost another frame of typing, nor consume the Enter that opened it.
+            send(&mut app, vec![]);
+            assert!(app.prompt.is_some());
+            if replace {
+                send(&mut app, vec![Event::Text("New name".into())]);
+            }
+            send(&mut app, vec![enter(true), enter(false)]);
+            assert!(app.prompt.is_none(), "Enter accepts the prompt immediately");
+            assert_eq!(app.s.active_layer().unwrap().name, if replace { "New name" } else { original.as_str() });
+            assert!(!app.playing);
+        }
+    }
+
     /// In a browser the editor keeps from the browser the keys of its shortcut table as the user
     /// set it (ADR 0137): a key bound in Edit › Keyboard Shortcuts is taken from then on, and
     /// the browser's own keys stay the browser's.
@@ -5855,6 +6229,269 @@ mod clipboard_key_tests {
         let now = elements(&app);
         frame(&ctx, &mut app, input(ctrl(), vec![Event::Cut]));
         assert!(elements(&app) < now, "Ctrl+X cut the selection");
+    }
+
+    /// A form that opens ready to type takes the keyboard once, and the first text typed lands in its field
+    /// (no click): the one-shot `Input::focus_once`, not a per-frame request that fights Craft's edit.
+    #[test]
+    fn typing_reaches_the_command_palette_and_find_fields_without_a_click() {
+        let (ctx, mut app) = app();
+        app.palette = Some(crate::dialogs::Palette::default());
+        for _ in 0..4 {
+            frame(&ctx, &mut app, input(Modifiers::NONE, vec![]));
+        }
+        frame(&ctx, &mut app, input(Modifiers::NONE, vec![Event::Text("zzzz".into())]));
+        for _ in 0..3 {
+            frame(&ctx, &mut app, input(Modifiers::NONE, vec![]));
+        }
+        frame(&ctx, &mut app, input(Modifiers::NONE, vec![Event::Text("q".into())]));
+        assert_eq!(app.palette.as_ref().map(|p| p.query.as_str()), Some("zzzzq"), "the palette keeps what was typed across frames");
+        app.palette = None;
+        crate::find_panel::open(&mut app);
+        for _ in 0..4 {
+            frame(&ctx, &mut app, input(Modifiers::NONE, vec![]));
+        }
+        frame(&ctx, &mut app, input(Modifiers::NONE, vec![Event::Text("ab".into())]));
+        frame(&ctx, &mut app, input(Modifiers::NONE, vec![]));
+        assert_eq!(app.find.text, "ab", "Find takes typing right after it opens");
+        assert!(!app.find.focus, "the one-shot request is spent once the field holds the keyboard");
+    }
+
+    #[test]
+    fn palette_paste_and_enter_use_the_new_query_in_one_frame() {
+        use eframe::App as _;
+
+        let (ctx, mut app) = app();
+        let send = |app: &mut App, events| {
+            let mut raw = input(Modifiers::NONE, events);
+            app.raw_input_hook(&ctx, &mut raw);
+            frame(&ctx, app, raw);
+        };
+        app.palette = Some(crate::dialogs::Palette::default());
+        for _ in 0..4 {
+            send(&mut app, vec![]);
+        }
+        let before = app.s.doc.clone();
+        let enter = Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        send(&mut app, vec![Event::Paste("Keyboard Shortcuts".into()), enter]);
+        assert!(app.palette.is_none());
+        assert!(app.show_shortcuts, "Return must use the pasted query");
+        assert_eq!(app.s.doc, before);
+        assert!(!app.playing);
+    }
+
+    #[test]
+    fn palette_dispatches_the_edit_between_return_down_and_up_once() {
+        use eframe::App as _;
+        let (ctx, mut app) = app();
+        let send = |app: &mut App, events| {
+            let mut raw = input(Modifiers::NONE, events);
+            app.raw_input_hook(&ctx, &mut raw);
+            frame(&ctx, app, raw);
+        };
+        let enter = |pressed| Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        let before = app.s.doc.clone();
+        app.palette = Some(crate::dialogs::Palette::default());
+        for _ in 0..4 {
+            send(&mut app, vec![]);
+        }
+        send(&mut app, vec![Event::Text("K".into())]);
+        assert!(app.palette.is_some());
+        assert!(!app.show_shortcuts);
+        send(&mut app, vec![enter(true), Event::Text("eyboard Shortcuts".into()), enter(false)]);
+        send(&mut app, vec![]);
+        assert!(app.palette.is_none());
+        assert!(app.show_shortcuts);
+        assert_eq!(app.s.doc, before);
+        assert!(!app.playing);
+    }
+
+    #[test]
+    fn only_text_after_a_plain_return_and_before_its_release_is_a_typed_return() {
+        use crate::dialogs::return_carries_text as typed;
+        let key = |key, pressed, modifiers| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+        let enter = |pressed| key(egui::Key::Enter, pressed, Modifiers::NONE);
+        let text = || Event::Text("Keyboard Shortcuts".into());
+        assert!(typed(&[enter(true), text()]), "Return, then text before its release");
+        assert!(typed(&[enter(true), text(), enter(false)]), "the release after the text");
+        assert!(typed(&[enter(true), Event::PointerMoved(egui::pos2(1.0, 1.0)), text()]), "a pointer event does not part them");
+        assert!(!typed(&[text(), enter(true)]), "text first: the field's submit has the Return");
+        assert!(!typed(&[enter(true), enter(false), text()]), "text after the release is no press's");
+        assert!(!typed(&[enter(true), Event::Paste("Keyboard Shortcuts".into())]), "a paste is a clipboard event, not typing");
+        assert!(!typed(&[enter(true), Event::Ime(egui::ImeEvent::Commit("か".into())), text()]), "an input method's Return");
+        assert!(!typed(&[enter(true), key(egui::Key::E, true, Modifiers::NONE), text()]), "the text belongs to its own press");
+        assert!(!typed(&[key(egui::Key::Enter, true, ctrl()), text()]), "a chord is not a plain Return");
+        assert!(!typed(&[key(egui::Key::Tab, true, Modifiers::NONE), text()]), "only Return");
+    }
+
+    #[test]
+    fn palette_keeps_a_return_whose_packet_carries_the_next_typing() {
+        use eframe::App as _;
+        let (ctx, mut app) = app();
+        let send = |app: &mut App, events| {
+            let mut raw = input(Modifiers::NONE, events);
+            app.raw_input_hook(&ctx, &mut raw);
+            frame(&ctx, app, raw);
+        };
+        let enter = |pressed| Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        let before = app.s.doc.clone();
+        app.palette = Some(crate::dialogs::Palette::default());
+        for _ in 0..4 {
+            send(&mut app, vec![]);
+        }
+        // The release arrives on the next pass, after the press carrying text.
+        send(&mut app, vec![enter(true), Event::Text("Keyboard Shortcuts".into())]);
+        assert!(app.palette.is_none(), "the Return ran the row for the edited query");
+        assert!(app.show_shortcuts);
+        send(&mut app, vec![enter(false)]);
+        send(&mut app, vec![]);
+        assert!(app.show_shortcuts, "the release runs nothing more");
+        assert_eq!(app.s.doc, before);
+        assert!(!app.playing);
+        // Text typed in a pass with no Return leaves the palette open.
+        app.show_shortcuts = false;
+        app.palette = Some(crate::dialogs::Palette::default());
+        for _ in 0..4 {
+            send(&mut app, vec![]);
+        }
+        send(&mut app, vec![Event::Text("Keyboard Shortcuts".into())]);
+        assert!(app.palette.is_some(), "typing alone runs nothing");
+        assert!(!app.show_shortcuts);
+    }
+
+    #[test]
+    fn the_palette_field_matches_the_heading_text_field_height() {
+        let (ctx, mut app) = app();
+        ctx.enable_accesskit();
+        app.palette = Some(crate::dialogs::Palette::default());
+        let mut nodes = Vec::new();
+        for _ in 0..4 {
+            let mut out = ctx.run_ui(input(Modifiers::NONE, vec![]), |ui| app.frame(ui));
+            out.textures_delta.clear();
+            nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+        }
+        let field = nodes.iter().map(|(_, n)| n).find(|n| n.label() == Some("Command palette")).and_then(|n| n.bounds()).expect("the palette field");
+        // Single-line Heading TextEdit laid out in the app's style, which the frames above applied.
+        let mut query = String::new();
+        let mut heading_height = 0.0;
+        let mut out = ctx.run_ui(input(Modifiers::NONE, vec![]), |ui| {
+            heading_height = ui.add(egui::TextEdit::singleline(&mut query).font(egui::TextStyle::Heading).desired_width(f32::INFINITY)).rect.height();
+        });
+        out.textures_delta.clear();
+        assert!(heading_height > ctx.global_style().spacing.interact_size.y, "Heading field {heading_height} is taller than a control");
+        assert!((field.height() as f32 - heading_height).abs() < 0.5, "palette field {} pt vs Heading field {heading_height} pt", field.height());
+    }
+
+    #[test]
+    fn command_palette_keeps_taking_typing_after_clicking_hint_line() {
+        use eframe::App as _;
+        let (ctx, mut app) = app();
+        ctx.enable_accesskit();
+        app.palette = Some(crate::dialogs::Palette::default());
+        let pass = |app: &mut App, events: Vec<Event>| {
+            let mut raw = input(Modifiers::NONE, events);
+            app.raw_input_hook(&ctx, &mut raw);
+            let mut out = ctx.run_ui(raw, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
+        };
+        let mut nodes = Vec::new();
+        for _ in 0..4 {
+            nodes = pass(&mut app, vec![]);
+        }
+        let hint_bounds = nodes
+            .iter()
+            .find(|(_, n)| {
+                n.value().is_some_and(|v| v.contains("Up/Down choose")) || n.label().is_some_and(|l| l.contains("Up/Down choose"))
+            })
+            .and_then(|(_, n)| n.bounds())
+            .expect("the palette hint line");
+        let hint_pt = egui::pos2(((hint_bounds.x0 + hint_bounds.x1) * 0.5) as f32, ((hint_bounds.y0 + hint_bounds.y1) * 0.5) as f32);
+        let click = |pressed| Event::PointerButton {
+            pos: hint_pt,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        // Click the hint line inside the palette, then type a query.
+        pass(&mut app, vec![Event::PointerMoved(hint_pt), click(true)]);
+        pass(&mut app, vec![click(false)]);
+        pass(&mut app, vec![Event::Text("zoom".into())]);
+        let query = app.palette.as_ref().expect("palette stayed open").query.as_str();
+        assert_eq!(query, "zoom", "typing reached the palette field after clicking the hint line");
+
+        // Click the hint line again with existing text, then type more letters.
+        pass(&mut app, vec![Event::PointerMoved(hint_pt), click(true)]);
+        pass(&mut app, vec![click(false)]);
+        pass(&mut app, vec![Event::Text(" in".into())]);
+        let query = app.palette.as_ref().expect("palette stayed open").query.as_str();
+        assert_eq!(query, "zoom in", "typing appended after clicking the hint line a second time");
+    }
+
+    #[test]
+    fn command_palette_edit_menu_keeps_focus_and_does_not_execute_command() {
+        use eframe::App as _;
+        let (ctx, mut app) = app();
+        ctx.enable_accesskit();
+        app.palette = Some(crate::dialogs::Palette::default());
+        let pass = |app: &mut App, events: Vec<Event>| {
+            let mut raw = input(Modifiers::NONE, events);
+            app.raw_input_hook(&ctx, &mut raw);
+            let mut out = ctx.run_ui(raw, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
+        };
+        let key_tap = |key| {
+            vec![
+                Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+                Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+            ]
+        };
+        for _ in 0..4 {
+            pass(&mut app, vec![]);
+        }
+        pass(&mut app, vec![Event::Text("zoom".into())]);
+        let nodes = pass(&mut app, vec![]);
+        let field_bounds = nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Command palette"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("the palette field");
+        let field_pt = egui::pos2(((field_bounds.x0 + field_bounds.x1) * 0.5) as f32, ((field_bounds.y0 + field_bounds.y1) * 0.5) as f32);
+
+        // Right-click the palette input to open Craft's shared field EditMenu.
+        pass(&mut app, vec![
+            Event::PointerMoved(field_pt),
+            Event::PointerButton { pos: field_pt, button: egui::PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE },
+        ]);
+        pass(&mut app, vec![Event::PointerButton { pos: field_pt, button: egui::PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE }]);
+        for _ in 0..3 {
+            pass(&mut app, vec![]);
+        }
+        assert!(crate::interface::overlay_open(&ctx), "EditMenu stayed open instead of palette stealing focus back");
+        assert!(app.palette.is_some(), "palette stayed open while EditMenu is open");
+
+        // Pressing ArrowDown + Enter runs the focused EditMenu command without executing the palette command.
+        pass(&mut app, key_tap(egui::Key::ArrowDown));
+        pass(&mut app, vec![]);
+        assert!(crate::interface::overlay_open(&ctx), "ArrowDown stayed inside EditMenu");
+        pass(&mut app, key_tap(egui::Key::Enter));
+        pass(&mut app, vec![]);
+        assert!(!crate::interface::overlay_open(&ctx), "Enter closed EditMenu");
+        assert!(app.palette.is_some(), "activating an EditMenu item must not execute/close the Command Palette");
+
+        // Re-open EditMenu and press Escape: closes only EditMenu, keeping the Command Palette open.
+        pass(&mut app, vec![
+            Event::PointerMoved(field_pt),
+            Event::PointerButton { pos: field_pt, button: egui::PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE },
+        ]);
+        pass(&mut app, vec![Event::PointerButton { pos: field_pt, button: egui::PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE }]);
+        pass(&mut app, vec![]);
+        assert!(crate::interface::overlay_open(&ctx), "EditMenu re-opened");
+        pass(&mut app, key_tap(egui::Key::Escape));
+        pass(&mut app, vec![]);
+        assert!(!crate::interface::overlay_open(&ctx), "Escape closed EditMenu");
+        assert!(app.palette.is_some(), "closing EditMenu with Escape must keep the Command Palette open");
     }
 
     #[test]
@@ -6070,7 +6707,9 @@ mod file_dialog_tests {
 
     #[test]
     fn picked_bitmap_appends_at_playhead_and_undo_restores_scene_or_symbol() {
-        let path = std::env::temp_dir().join(format!("anicraft-picker-bitmap-{}.png", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("anicraft-picker-bitmap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.png");
         std::fs::write(&path, anicraft_render::encode_png(2, 4, &[255; 32]).unwrap()).unwrap();
         for symbol in [false, true] {
             let ctx = egui::Context::default();
@@ -6090,7 +6729,7 @@ mod file_dialog_tests {
                 let (tx, rx) = std::sync::mpsc::channel();
                 app.file_dialog = Some(("file.import", "path", rx));
                 tx.send(Some(path.clone())).unwrap();
-                app.poll_file_dialog();
+                app.poll_file_dialog(&ctx);
             };
             pick(&mut app);
             assert_eq!(app.s.layer, layer);
@@ -6111,7 +6750,7 @@ mod file_dialog_tests {
             assert_eq!(app.s.doc, locked);
             assert!(app.status.as_ref().is_some_and(|status| status.error && status.text.contains("locked")));
         }
-        std::fs::remove_file(path).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A document the system hands over while a file dialog is up waits for its answer and the
@@ -6139,7 +6778,7 @@ mod file_dialog_tests {
         assert_eq!(app.s.path, None, "nothing opens while the dialog is up");
         // The answer is a file that exists: Replace? is asked, and the open still waits.
         answer.send(Some(existing.clone())).unwrap();
-        app.poll_file_dialog();
+        app.poll_file_dialog(&ctx);
         frame(&mut app);
         assert_eq!(app.s.path, None, "nothing opens while the overwrite question is open");
         // Replace, as the confirmation's button does.
