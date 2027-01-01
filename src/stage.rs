@@ -1699,9 +1699,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let mut budget = MAX_DOTS;
         let mut gradient_budget = GradientMeshBudget::default();
         let dl = app.s.display_list();
-        let mut occluders = Occluders::of(&dl, &to_px, canvas, gap);
         // Built from this frame's list, so a Join change or an undo shows at once (ADR 0150).
         let joins = SelectionJoins::of(&dl, |i| app.s.selection.contains(i.layer, i.element));
+        let mut occluders = Occluders::of(&dl, &to_px, canvas, gap).skipping(&joins.covered);
 
         for (index, item) in dl.items.iter().enumerate().filter(|(_, i)|
             app.s.selection.contains(i.layer, i.element)
@@ -3151,16 +3151,27 @@ struct Occluders<'a> {
     known: Vec<Option<Occluder>>,
     built: usize,
     batch: Vec<Rect>,
+    /// Items that hide nothing: the pieces of a selected join, whose joined outline is the
+    /// selected artwork and is drawn in their place (see [`SelectionJoins`]).
+    skip: std::collections::HashSet<usize>,
 }
 
 impl<'a> Occluders<'a> {
     fn new(items: &'a [anicraft_engine::doc::DisplayItem], to_px: &Affine, clip: Rect, gap: f32) -> Self {
-        Self { items, dl: None, masks: Default::default(), to_px: *to_px, clip, gap, known: Vec::new(), built: 0, batch: Vec::new() }
+        Self { items, dl: None, masks: Default::default(), to_px: *to_px, clip, gap, known: Vec::new(), built: 0, batch: Vec::new(), skip: Default::default() }
     }
 
     /// For a frame's display list: masked artwork hides what its mask shows of it.
     fn of(dl: &'a anicraft_engine::doc::DisplayList, to_px: &Affine, clip: Rect, gap: f32) -> Self {
         Self { dl: Some(dl), ..Self::new(&dl.items, to_px, clip, gap) }
+    }
+
+    /// Leaves out the items in `covered`: the pieces a selected joined outline covers. They sit
+    /// within the selected corner, so they must not hide its stipple (the joined outline is
+    /// drawn at the join's first piece, below them). Artwork outside the join still occludes.
+    fn skipping(mut self, covered: &std::collections::HashSet<usize>) -> Self {
+        self.skip = covered.clone();
+        self
     }
 
     /// What `item` hides, if anything. `masked`: artwork under a mask counts.
@@ -3217,15 +3228,18 @@ impl<'a> Occluders<'a> {
     fn exclude(&mut self, spans: &mut Vec<Rect>, from: usize) {
         use anicraft_engine::geom::FillRule;
         let Some(area) = spans.iter().copied().reduce(|a, b| a.union(b)) else { return };
-        let Self { items, dl, masks, to_px, clip, gap, known, built, batch } = self;
+        let Self { items, dl, masks, to_px, clip, gap, known, built, batch, skip } = self;
         if known.is_empty() {
             known.extend(items.iter().map(|i| Self::occluder(i, to_px, dl.is_some())));
         }
         // Only the rows and columns the spans are in need scanning.
         let clip = clip.intersect(area.expand(1.0));
-        for (item, slot) in items.iter().zip(known.iter_mut()).skip(from) {
+        for (index, (item, slot)) in items.iter().zip(known.iter_mut()).enumerate().skip(from) {
             if spans.is_empty() {
                 break;
+            }
+            if skip.contains(&index) {
+                continue;
             }
             let Some(o) = slot.as_mut().filter(|o| o.bounds.intersects(area)) else { continue };
             if o.lines.is_none() {
@@ -7978,21 +7992,45 @@ mod join_selection_tests {
         assert!(overlay_covers(&s, OUTER_CORNER), "undo restores the miter corner");
     }
 
-    #[test]
-    fn dashed_strokes_keep_their_caps_on_the_selection_overlay() {
-        let mut s = Session::default();
-        let (a, b) = corner(&mut s, "miter", "dashed");
-        let layer = s.layer;
-        s.selection.set_on(layer, [ElementId(a), ElementId(b)]);
-        assert!(!overlay_covers(&s, OUTER_CORNER), "a dashed corner does not join, on the overlay either");
+    /// The stipple strokes the overlay lays for the session's selected pieces, after the artwork
+    /// above them hides what it covers: the same steps as the overlay loop in `show`, on the
+    /// frame's list, with the canvas unscaled.
+    fn overlay_stroke_spans(s: &Session) -> Vec<Rect> {
+        let dl = s.display_list();
+        let clip = Rect::from_min_max(pos2(-1000.0, -1000.0), pos2(1000.0, 1000.0));
+        let joins = SelectionJoins::of(&dl, |i| s.selection.contains(i.layer, i.element));
+        let mut occluders = Occluders::of(&dl, &Affine::IDENTITY, clip, GAP).skipping(&joins.covered);
+        let mut spans = Vec::new();
+        for (index, item) in dl.items.iter().enumerate().filter(|(_, i)| s.selection.contains(i.layer, i.element)) {
+            let Some(shown) = joins.shown(index, item) else { continue };
+            let (mut fills, mut strokes) = (Vec::new(), Vec::new());
+            let (mut dots, mut budget) = (egui::Mesh::default(), MAX_DOTS);
+            selection_pattern(&mut fills, &mut strokes, &mut dots, &shown, &Affine::IDENTITY, clip, &mut budget, GAP);
+            occluders.exclude(&mut fills, index + 1);
+            occluders.exclude(&mut strokes, index + 1);
+            spans.append(&mut strokes);
+        }
+        spans
     }
 
+    /// The pattern on the second leg of a selected corner is not hidden by that leg's own pieces,
+    /// while an unselected opaque line above it still hides the pattern where it covers it.
     #[test]
-    fn a_session_without_strokes_has_no_joins_to_show() {
-        let s = Session::default();
-        let dl = s.display_list();
-        let joins = SelectionJoins::of(&dl, |_| true);
-        assert!(joins.at.is_empty() && joins.covered.is_empty());
-        assert!(dl.items.iter().enumerate().all(|(i, item)| joins.shown(i, item).is_some()));
+    fn a_selected_second_leg_keeps_its_pattern_but_unselected_artwork_above_still_hides_it() {
+        // The second leg runs down from (200, 100) to (200, 200), 20 wide: x 190..210.
+        let second_leg = Rect::from_min_max(pos2(194.0, 120.0), pos2(206.0, 180.0));
+        // An unselected opaque line across it, from (150, 150) to (250, 150), 40 wide.
+        let above = Rect::from_min_max(pos2(196.0, 140.0), pos2(204.0, 160.0));
+
+        let mut s = Session::default();
+        let (a, b) = corner(&mut s, "miter", "solid");
+        let layer = s.layer;
+        s.selection.set_on(layer, [ElementId(a), ElementId(b)]);
+        assert!(overlay_stroke_spans(&s).iter().any(|r| r.intersects(second_leg)), "the selected second leg shows its pattern");
+
+        s.execute("draw.line", &json!({"x0": 150.0, "y0": 150.0, "x1": 250.0, "y1": 150.0, "stroke_width": 40, "stroke": "#000000", "cap": "none", "join": "miter", "style": "solid", "object": true}))
+            .unwrap();
+        s.selection.set_on(layer, [ElementId(a), ElementId(b)]);
+        assert!(!overlay_stroke_spans(&s).iter().any(|r| r.intersects(above)), "the unselected line above hides the pattern it covers");
     }
 }

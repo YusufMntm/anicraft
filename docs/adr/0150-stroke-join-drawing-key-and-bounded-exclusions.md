@@ -40,6 +40,9 @@ Consequences:
   nor blocks a corner.
 * Independent drawings never join: a run has to be one drawing, and its grid never sees another.
 * A junction of three pieces of the same drawing still stays unjoined (exclusion A below).
+* An object between raw pieces splits the drawing. Pieces above an object in the layer, including
+  older imported raw pieces, start a new drawing when an object sits between them and the pieces
+  below it, so a corner across that object does not join.
 * Element-level joins (Convert Lines to Fills) already take one slice of elements as one scope and
   are unchanged.
 
@@ -50,6 +53,9 @@ For each frame, the stage builds `SelectionJoins` from the display list's `strok
 * A join whose pieces are **all** selected draws its joined outline once, at its first piece,
   with that piece's transform and stroke. The other pieces are skipped, since the joined outline
   covers them. The outline is the same one the stage draws, so corners show the chosen Join.
+  The covered pieces also hide nothing in the occluder pass: a later piece of the same selected
+  corner must not remove the stipple from the joined outline. Unselected artwork above the corner
+  still hides what it covers.
 * A join with an unselected piece keeps each selected piece's own outline. Nothing unselected is
   stippled. This is a known gap (exclusion E below).
 * Joins that are not opaque solid uniform strokes have no record and keep their caps, exactly as

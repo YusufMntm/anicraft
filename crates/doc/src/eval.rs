@@ -127,6 +127,10 @@ pub struct DisplayItem {
     /// shapes of one keyframe, whose fills lie side by side and never under each other). Where
     /// two such fills share an edge a renderer adds up what each covers of a pixel instead of
     /// drawing one over the other, so nothing below shows through the edge (ADR 0138).
+    ///
+    /// A run of `joins` items is one drawing for stroke joins (the drawing key in
+    /// [`crate::stroke_join`], ADR 0150): any other item in the layer between them, an object or
+    /// an older imported piece above one, ends the drawing, so pieces on either side never join.
     pub joins: bool,
     /// Layer space → stage space (without element or group transforms): the space in which raw
     /// stroke corner joins compare endpoints, so camera zoom, parent-layer rigs and enclosing

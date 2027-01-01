@@ -95,7 +95,9 @@ impl StrokeJoin {
             {
                 return false;
             }
-            display_record(it).and_then(|r| r.joinable) == Some(target.style)
+            // The drawing key is only part of the endpoint scope, which this check does not
+            // compare; the style alone decides whether the item still joins.
+            display_record(it, 0).and_then(|r| r.joinable) == Some(target.style)
         })
     }
 }
