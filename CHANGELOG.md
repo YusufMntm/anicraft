@@ -5,8 +5,8 @@
 * **Stroke joins on the selection.** A selected raw drawing now shows its corners with the chosen
   Join (Miter, Round or Bevel) instead of two caps, and a Join change or undo shows at once while
   the drawing stays selected. A corner joins only with pieces of its own drawing: another
-  drawing's line ending on the corner no longer blocks it, and separate drawings never join
-  (ADR 0150; #589).
+  drawing's line ending on the corner no longer blocks it, and separate drawings never join.
+  HTML export and Convert Lines to Fills decide corners the same way as the stage (ADR 0150; #589).
 * **Import Image Sequence** (#999, backlog P-037). Choosing a numbered picture in **File ›
   Import › Import to Stage…** or **File › Import › Import Image Sequence…** searches its folder
   on a background thread and asks whether to **Import entire sequence**, **Import from this

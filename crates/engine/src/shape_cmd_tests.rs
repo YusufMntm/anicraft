@@ -369,6 +369,43 @@ fn lines_to_fills_does_not_join_raw_lines_on_mask_layer() {
 }
 
 #[test]
+fn a_corner_of_one_drawing_joins_across_an_object_on_stage_html_and_convert_alike() {
+    // A and B make a corner of one drawing. An object X lies between that drawing and C, which
+    // ends on the same point: C is another drawing, so it neither blocks the corner nor joins it.
+    let outer_corner = Vec2::new(205.0, 95.0);
+    let mut s = blank(false);
+    let line = |s: &mut Session, x0: f32, y0: f32, x1: f32, y1: f32, object: bool| {
+        let v = run(s, "draw.line", json!({"x0": x0, "y0": y0, "x1": x1, "y1": y1, "stroke": "#000000", "stroke_width": 20, "cap": "none", "join": "miter", "miter": 10, "object": object}));
+        ElementId(v["element"].as_u64().unwrap())
+    };
+    let a = line(&mut s, 100.0, 100.0, 200.0, 100.0, false);
+    let b = line(&mut s, 200.0, 100.0, 200.0, 200.0, false);
+    line(&mut s, 300.0, 250.0, 380.0, 250.0, true);
+    let c = line(&mut s, 200.0, 0.0, 200.0, 100.0, false);
+
+    // Stage: the corner joins A and B, and only them.
+    let dl = s.display_list();
+    let index = |id: ElementId| dl.items.iter().position(|i| i.element == id).unwrap();
+    let mut pair = vec![index(a), index(b)];
+    pair.sort_unstable();
+    let stage: Vec<Vec<usize>> = dl.stroke_joins.iter().map(|j| j.replaces.clone()).collect();
+    assert_eq!(stage, vec![pair], "the stage joins A and B across the object");
+
+    // HTML: A and B bake as one shape; the object and C as one each (C does not cap the corner).
+    let html = anicraft_render::html::movie(&s.doc, &anicraft_render::html::HtmlOptions::default());
+    let html_items = html.json["contents"][0]["l"][0]["e"].as_array().unwrap().len();
+    assert_eq!(html_items, 3, "HTML joins A and B as the stage does: {}", html.json);
+
+    // Convert Lines to Fills on A and B: the fill covers the miter tip, and C stays a line.
+    s.selection.clear();
+    s.selection.extend_on(s.layer, vec![a, b]);
+    run(&mut s, "modify.lines_to_fills", json!({}));
+    let covers = shapes(&s).iter().any(|(_, sh, m)| sh.fill.is_some() && sh.path.contains(outer_corner, m, sh.fill_rule));
+    assert!(covers, "Convert Lines to Fills joins A and B: the corner's miter tip is filled");
+    assert!(shapes(&s).iter().any(|(id, sh, _)| *id == c && sh.fill.is_none()), "C is not converted, and stays a line");
+}
+
+#[test]
 fn lines_to_fills_join_keeps_entire_chain_when_outline_is_empty() {
     // Two raw lines forming a corner whose stroke width is positive (so plan_element_joins
     // chains them) yet subnormal enough that `hw = width * scale * 0.5` underflows to 0 and

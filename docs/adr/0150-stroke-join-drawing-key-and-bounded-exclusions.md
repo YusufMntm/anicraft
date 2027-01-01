@@ -40,11 +40,16 @@ Consequences:
   nor blocks a corner.
 * Independent drawings never join: a run has to be one drawing, and its grid never sees another.
 * A junction of three pieces of the same drawing still stays unjoined (exclusion A below).
-* An object between raw pieces splits the drawing. Pieces above an object in the layer, including
-  older imported raw pieces, start a new drawing when an object sits between them and the pieces
-  below it, so a corner across that object does not join.
-* Element-level joins (Convert Lines to Fills) already take one slice of elements as one scope and
-  are unchanged.
+* Any other element between raw pieces ends the drawing, whether or not it draws anything: an
+  object, a symbol instance, or an older imported piece that is not merged. A run of merged
+  shapes before that element is one drawing and still joins; the pieces after it are another
+  drawing, so they neither join the run nor block its corner. Two raw lines A and B that make a
+  corner, then an object, then a line C ending on the same point: A and B join, and C does not.
+* Element-level joins (HTML export and Convert Lines to Fills) take the same key. In a layer's or
+  group's element list, a merged shape that follows another merged shape continues its drawing,
+  and any other element starts one; each drawing's endpoint grid, blockers included, is built from
+  its own pieces. So the stage, HTML and Convert Lines to Fills decide every corner alike. Test:
+  `a_corner_of_one_drawing_joins_across_an_object_on_stage_html_and_convert_alike`.
 
 ### The selection overlay uses the frame's joins
 
@@ -53,9 +58,11 @@ For each frame, the stage builds `SelectionJoins` from the display list's `strok
 * A join whose pieces are **all** selected draws its joined outline once, at its first piece,
   with that piece's transform and stroke. The other pieces are skipped, since the joined outline
   covers them. The outline is the same one the stage draws, so corners show the chosen Join.
-  The covered pieces also hide nothing in the occluder pass: a later piece of the same selected
-  corner must not remove the stipple from the joined outline. Unselected artwork above the corner
-  still hides what it covers.
+  In the occluder pass the joined outline stands in for the first piece's own path, and the
+  covered pieces hide nothing. So a lower selected line is hidden where the corner's second leg
+  lies, as the stage draws it; a later piece of the same selected corner does not remove the
+  stipple from the joined outline; and unselected artwork above the corner still hides what it
+  covers.
 * A join with an unselected piece keeps each selected piece's own outline. Nothing unselected is
   stippled. This is a known gap (exclusion E below).
 * Joins that are not opaque solid uniform strokes have no record and keep their caps, exactly as
@@ -69,10 +76,12 @@ frame or scene shows that frame's joins.
 
 ### Exports and headless evaluation
 
-Stage, selection overlay, SVG, HTML, Lottie, PNG and Convert Lines to Fills all read the same
-`stroke_joins`, so they agree on which corners join. The headless CLI and MCP evaluate the same
-display list, so their results change only in the selection overlay, which they do not draw,
-and in the drawing key (a corner that another drawing capped before now joins, in every export).
+Stage, selection overlay, SVG and PNG read the frame's `stroke_joins`. HTML export and Convert
+Lines to Fills call the element planner, which applies the same drawing key, so all of them agree
+on which corners join. Lottie is import-only (ADR 0146) and has no corner join of its own. The
+headless CLI and MCP evaluate the same display list, so their results change only in the selection
+overlay, which they do not draw, and in the drawing key (a corner that another drawing capped
+before now joins, in every export).
 
 ## Bounded exclusions
 
@@ -98,6 +107,12 @@ D. **Once per evaluated frame.** The join is planned once when the frame is eval
    recorded on the display list. Renderers, exporters and the overlay read that record; none of
    them re-plans. A frame is re-planned only when the document, frame or scene changes.
 
+F. **Occluders of unselected corners stay raw (selection overlay).** The joined outline replaces
+   a raw first piece in the occluder pass only for a join whose pieces are all selected. A join
+   with an unselected piece keeps its raw pieces as artwork, so a lower selected line under that
+   corner's miter tip can show where the stage draws the tip. The stage's own output is unchanged.
+   Covering unselected corners too would be a change to every overlay, so it is a follow-up.
+
 E. **Partial selection keeps caps (selection overlay).** Selecting some pieces of a drawing
    shows each selected piece's own outline, so its corner keeps caps on the overlay. Showing the
    joined corner for a partial selection would need the overlay to clip the joined outline to
@@ -110,5 +125,5 @@ E. **Partial selection keeps caps (selection overlay).** Selecting some pieces o
   (covered, not covered), not exact coordinates.
 * Drawings separated by any other element no longer block each other's corners. A corner drawn
   next to another drawing's endpoint now joins where it used to show caps.
-* Follow-ups, separate from this ADR: the partial-selection overlay (E), and three-way and
-  translucent corners as a design of their own (A, B).
+* Follow-ups, separate from this ADR: the partial-selection overlay (E), the occluders of unselected
+  corners (F), and three-way and translucent corners as a design of their own (A, B).

@@ -10,8 +10,8 @@
 //! space (with element and group transforms applied, without camera, parent-layer rig or enclosing
 //! symbol instances), so zoom and instance scale never change which corners join. All chaining goes
 //! through the single linear, grid-bounded builder in [`anicraft_geom::morph`], capped at
-//! [`MAX_JOIN_EDGES`] edges per frame. Renderers, SVG, Lottie, HTML export and Convert Lines to
-//! Fills share this same core.
+//! [`MAX_JOIN_EDGES`] edges per frame. Renderers, SVG, PNG, HTML export and Convert Lines to Fills
+//! share this same core (Lottie is import-only and has no corner join).
 //!
 //! **Drawing key.** A stroke joins only pieces of its own drawing: a run of merged raw shapes in
 //! one layer, with no other element between them ([`DisplayItem::joins`]). The endpoint grid that
@@ -451,7 +451,11 @@ pub fn record_display_joins_with_cap(dl: &mut DisplayList, max_edges: usize) -> 
     work
 }
 
-fn element_record(el: &Element, eligible: bool, fade_run: Option<u32>) -> Option<StrokeRecord<'_, Option<u32>>> {
+/// Where an element's endpoints are compared: its fade run and its drawing (the same drawing key
+/// as [`DisplayScope`], so the HTML export and Convert Lines to Fills decide corners as the stage does).
+type ElementScope = (Option<u32>, u32);
+
+fn element_record(el: &Element, eligible: bool, fade_run: Option<u32>, drawing: u32, continues: bool) -> Option<StrokeRecord<'_, ElementScope>> {
     let ElementKind::Shape(s) = &el.kind else { return None };
     if !s.merge || s.fill.is_some() || s.warp.is_some() || !el.transform.is_finite() {
         return None;
@@ -472,7 +476,7 @@ fn element_record(el: &Element, eligible: bool, fade_run: Option<u32>) -> Option
     } else {
         None
     };
-    Some(StrokeRecord { scope: fade_run, path: &s.path, transform: el.transform, joinable, continues: true })
+    Some(StrokeRecord { scope: (fade_run, drawing), path: &s.path, transform: el.transform, joinable, continues })
 }
 
 /// Plans raw stroke corner joins over one layer's or group's elements. Elements for which
@@ -485,16 +489,31 @@ pub fn plan_element_joins(els: &[Arc<Element>], eligible: impl Fn(&Element) -> b
 /// [`plan_element_joins`] with an explicit predicate for elements whose authored colour chain
 /// carries an alpha offset (so cancelled offsets inside nested groups still prevent fade-run
 /// grouping, matching timeline evaluation).
+///
+/// The drawing key is the evaluator's ([`DisplayItem::joins`]): a merged shape that follows
+/// another merged shape continues its drawing, and any other element starts a new one. Each
+/// drawing's endpoint grid (blockers included) is built from that drawing's pieces alone, so this
+/// planner agrees with the stage on every corner.
 pub fn plan_element_joins_with_offsets(
     els: &[Arc<Element>],
     eligible: impl Fn(&Element) -> bool,
     alpha_offset: impl Fn(&Element) -> bool,
 ) -> Vec<StrokeJoin> {
     let fade_runs = crate::eval::merged_fade_runs(els, alpha_offset);
-    let records: Vec<Option<StrokeRecord<'_, Option<u32>>>> = els
+    let mut drawing = 0u32;
+    let mut prev_merged = false;
+    let records: Vec<Option<StrokeRecord<'_, ElementScope>>> = els
         .iter()
         .enumerate()
-        .map(|(i, el)| element_record(el, eligible(el), fade_runs.get(i).copied().flatten()))
+        .map(|(i, el)| {
+            let merged = matches!(&el.kind, ElementKind::Shape(s) if s.merge);
+            let continues = merged && prev_merged;
+            if !continues {
+                drawing = drawing.wrapping_add(1);
+            }
+            prev_merged = merged;
+            element_record(el, eligible(el), fade_runs.get(i).copied().flatten(), drawing, continues)
+        })
         .collect();
     plan_stroke_joins(&records, MAX_JOIN_EDGES).0
 }
