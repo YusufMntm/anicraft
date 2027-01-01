@@ -257,12 +257,15 @@ fn lines_to_fills(s: &mut Session, p: &Value) -> Result<Value> {
         Taken(ElementId),
     }
     let mut chained: std::collections::HashMap<ElementId, ChainRole> = std::collections::HashMap::new();
-    for j in anicraft_doc::plan_element_joins(&shown, |el| ids.contains(&el.id) && matches!(&el.kind, ElementKind::Shape(sh) if sh.warp.is_none())) {
-        let Some(head) = shown.get(j.at).map(|el| el.id) else { continue };
-        for &r in &j.replaces {
-            if let Some(el) = shown.get(r) {
-                let role = if r == j.at { ChainRole::Head(j.path.clone()) } else { ChainRole::Taken(head) };
-                chained.insert(el.id, role);
+    // Mask artwork never joins on the stage (`display_record` skips `masks.is_some()`).
+    if s.active_layer().is_none_or(|l| l.kind != anicraft_doc::LayerKind::Mask) {
+        for j in anicraft_doc::plan_element_joins(&shown, |el| ids.contains(&el.id) && matches!(&el.kind, ElementKind::Shape(sh) if sh.warp.is_none())) {
+            let Some(head) = shown.get(j.at).map(|el| el.id) else { continue };
+            for &r in &j.replaces {
+                if let Some(el) = shown.get(r) {
+                    let role = if r == j.at { ChainRole::Head(j.path.clone()) } else { ChainRole::Taken(head) };
+                    chained.insert(el.id, role);
+                }
             }
         }
     }

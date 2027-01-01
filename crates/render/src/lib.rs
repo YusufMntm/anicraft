@@ -1507,6 +1507,7 @@ mod tests {
     fn item(path: Path, fill: Paint) -> DisplayItem {
         DisplayItem {
             joins: false,
+            space: Affine::IDENTITY,
             path: Arc::new(path),
             transform: Affine::IDENTITY,
             fill: Some(fill),

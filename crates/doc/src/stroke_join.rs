@@ -6,14 +6,16 @@
 //!
 //! This pass runs **once per evaluated frame** (layer L1, pure) and records [`StrokeJoin`] entries
 //! on [`DisplayList::stroke_joins`] without mutating [`DisplayList::items`] (so ids, links and hit
-//! testing keep every raw run). All chaining goes through the single linear, grid-bounded builder
-//! in [`anicraft_geom::morph`], capped at [`MAX_JOIN_EDGES`] edges per frame. Renderers, SVG,
-//! Lottie, HTML export and Convert Lines to Fills share this same core.
+//! testing keep every raw run). Endpoints and grids are always compared in the timeline layer's own
+//! space (with element and group transforms applied, without camera, parent-layer rig or enclosing
+//! symbol instances), so zoom and instance scale never change which corners join. All chaining goes
+//! through the single linear, grid-bounded builder in [`anicraft_geom::morph`], capped at
+//! [`MAX_JOIN_EDGES`] edges per frame. Renderers, SVG, Lottie, HTML export and Convert Lines to
+//! Fills share this same core.
 
-use crate::{Cap, ColorTransform, DisplayItem, DisplayList, Element, ElementId, ElementKind, Join, LayerId, Shape, Stroke};
+use crate::{Cap, ColorTransform, DisplayItem, DisplayList, Element, ElementId, ElementKind, Join, LayerId, Stroke};
 use anicraft_geom::morph::{EndpointGrid, chain_pieces_with_grid};
 use anicraft_geom::{Affine, Path, PathCmd};
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::Arc;
@@ -35,6 +37,7 @@ const MAX_GRID_STEPS_PER_EDGE: usize = 4;
 struct ReplacedItem {
     element: ElementId,
     transform: Affine,
+    space: Affine,
     path: Arc<Path>,
 }
 
@@ -80,6 +83,7 @@ impl StrokeJoin {
                 || it.clip != first.clip
                 || it.group != first.group
                 || it.transform != expected.transform
+                || it.space != expected.space
                 || !(Arc::ptr_eq(&it.path, &expected.path) || *it.path == *expected.path)
             {
                 return false;
@@ -92,6 +96,10 @@ impl StrokeJoin {
 /// Canonical float bits for hashing/equality (`-0.0` normalised to `+0.0`).
 fn f32_bits(v: f32) -> u32 {
     if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
+}
+
+fn affine_bits(m: &Affine) -> [u32; 6] {
+    m.m.map(f32_bits)
 }
 
 /// Hashed style + linear-transform key for contiguous joinable raw strokes.
@@ -220,7 +228,7 @@ fn plan_stroke_joins<S: Eq + Hash + Copy>(records: &[Option<StrokeRecord<'_, S>>
         return (Vec::new(), 0);
     }
 
-    // Pass 2: build one stage-space endpoint grid per active scope from EVERY raw stroke in that
+    // Pass 2: build one layer-space endpoint grid per active scope from EVERY raw stroke in that
     // scope (joinable or blocking, even across intervening fills or different styles) so 3-way
     // junctions stay unjoined.
     // A grid costs one step per path command of the strokes in its scope, and the grids of one
@@ -333,13 +341,13 @@ fn plan_stroke_joins<S: Eq + Hash + Copy>(records: &[Option<StrokeRecord<'_, S>>
         let mut roots: Vec<usize> = comp_members.keys().copied().collect();
         roots.sort_unstable();
         for root in roots {
-            let (Some(mut members), Some(stage_path)) = (comp_members.remove(&root), comp_paths.remove(&root)) else { continue };
+            let (Some(mut members), Some(layer_path)) = (comp_members.remove(&root), comp_paths.remove(&root)) else { continue };
             members.sort_unstable();
             members.dedup();
             let Some(&at) = members.first() else { continue };
             let Some(rec) = records.get(at).and_then(Option::as_ref) else { continue };
             let Some(inv) = rec.transform.inverse() else { continue };
-            let local_path = stage_path.transformed(&inv);
+            let local_path = layer_path.transformed(&inv);
             joins.push(StrokeJoin { at, replaces: members, path: Arc::new(local_path), target: None });
         }
         if hit_cap {
@@ -349,24 +357,49 @@ fn plan_stroke_joins<S: Eq + Hash + Copy>(records: &[Option<StrokeRecord<'_, S>>
     (joins, total_work)
 }
 
-type DisplayScope = (LayerId, Option<u32>, Option<u32>, Option<u32>);
+type DisplayScope = (LayerId, Option<u32>, Option<u32>, Option<u32>, [u32; 6]);
 
 fn display_record(it: &DisplayItem) -> Option<StrokeRecord<'_, DisplayScope>> {
-    if !it.merge || it.fill.is_some() || it.outline.is_some() || it.guide || it.masks.is_some() || it.warp.is_some() || !it.transform.is_finite() {
+    if !it.merge
+        || it.fill.is_some()
+        || it.outline.is_some()
+        || it.guide
+        || it.masks.is_some()
+        || it.warp.is_some()
+        || !it.transform.is_finite()
+        || !it.space.is_finite()
+    {
         return None;
     }
     let st = it.stroke.as_ref().filter(|s| s.width.is_finite() && s.width > 0.0)?;
+    let inv_space = it.space.inverse()?;
+    let local_xf = if it.transform == it.space {
+        Affine::IDENTITY
+    } else if it.space == Affine::IDENTITY {
+        it.transform
+    } else {
+        inv_space.mul(&it.transform)
+    };
+    if !local_xf.is_finite() {
+        return None;
+    }
     let joinable = if st.profile.is_none()
         && st.style.dash.is_none()
         && is_opaque(st, &it.color)
-        && it.transform.inverse().is_some()
-        && it.transform.mean_scale() > 1e-6
+        && local_xf.inverse().is_some()
+        && local_xf.mean_scale() > 1e-6
     {
         Some(StyleKey::of(st, &it.color, &it.transform))
     } else {
         None
     };
-    Some(StrokeRecord { scope: (it.layer, it.clip, it.masks, it.group), path: &it.path, transform: it.transform, joinable, continues: it.joins })
+    Some(StrokeRecord {
+        scope: (it.layer, it.clip, it.masks, it.group, affine_bits(&it.space)),
+        path: &it.path,
+        transform: local_xf,
+        joinable,
+        continues: it.joins,
+    })
 }
 
 /// Computes and records raw stroke corner joins on `dl` once (using [`MAX_JOIN_EDGES`]).
@@ -385,7 +418,7 @@ pub fn record_display_joins_with_cap(dl: &mut DisplayList, max_edges: usize) -> 
         let Some(items) = j
             .replaces
             .iter()
-            .map(|&r| dl.items.get(r).map(|it| ReplacedItem { element: it.element, transform: it.transform, path: it.path.clone() }))
+            .map(|&r| dl.items.get(r).map(|it| ReplacedItem { element: it.element, transform: it.transform, space: it.space, path: it.path.clone() }))
             .collect::<Option<Vec<_>>>()
         else {
             continue;
@@ -396,13 +429,16 @@ pub fn record_display_joins_with_cap(dl: &mut DisplayList, max_edges: usize) -> 
     work
 }
 
-fn element_record(el: &Element, eligible: bool) -> Option<StrokeRecord<'_, u8>> {
+fn element_record(el: &Element, eligible: bool, fade_run: Option<u32>) -> Option<StrokeRecord<'_, Option<u32>>> {
     let ElementKind::Shape(s) = &el.kind else { return None };
     if !s.merge || s.fill.is_some() || s.warp.is_some() || !el.transform.is_finite() {
         return None;
     }
     let st = s.stroke.as_ref().filter(|st| st.width.is_finite() && st.width > 0.0)?;
-    let ct = el.color.transform();
+    let raw_ct = el.color.transform();
+    // Inside a merged fade run the evaluator moves the element's alpha factor onto the run's
+    // group, so the stroke draws with `without_alpha` (opaque paint still joins).
+    let ct = if fade_run.is_some() { raw_ct.without_alpha() } else { raw_ct };
     let joinable = if eligible
         && st.profile.is_none()
         && st.style.dash.is_none()
@@ -414,54 +450,29 @@ fn element_record(el: &Element, eligible: bool) -> Option<StrokeRecord<'_, u8>> 
     } else {
         None
     };
-    Some(StrokeRecord { scope: 0, path: &s.path, transform: el.transform, joinable, continues: true })
+    Some(StrokeRecord { scope: fade_run, path: &s.path, transform: el.transform, joinable, continues: true })
 }
 
 /// Plans raw stroke corner joins over one layer's or group's elements. Elements for which
 /// `eligible` returns `false` (e.g. unselected lines in Convert Lines to Fills) are never joined
 /// themselves, but raw strokes among them still count as blocking ends at corners.
 pub fn plan_element_joins(els: &[Arc<Element>], eligible: impl Fn(&Element) -> bool) -> Vec<StrokeJoin> {
-    let records: Vec<Option<StrokeRecord<'_, u8>>> = els.iter().map(|el| element_record(el, eligible(el))).collect();
-    plan_stroke_joins(&records, MAX_JOIN_EDGES).0
+    plan_element_joins_with_offsets(els, eligible, |el| el.color.transform().add[3] != 0.0)
 }
 
-/// Element-level form of [`record_display_joins`] for callers that work directly on evaluated
-/// keyframe elements (HTML export). Contiguous opaque raw stroke runs of one style that meet at
-/// plain corners are returned already chained; borrowed unchanged when nothing joins.
-pub fn join_raw_stroke_elements(els: &[Arc<Element>]) -> Cow<'_, [Arc<Element>]> {
-    let joins = plan_element_joins(els, |_| true);
-    if joins.is_empty() {
-        return Cow::Borrowed(els);
-    }
-    let n = els.len();
-    let mut replace_path: Vec<Option<&Arc<Path>>> = vec![None; n];
-    let mut skip = vec![false; n];
-    for j in &joins {
-        if let Some(slot) = replace_path.get_mut(j.at) {
-            *slot = Some(&j.path);
-        }
-        for &r in &j.replaces {
-            if r != j.at
-                && let Some(s) = skip.get_mut(r)
-            {
-                *s = true;
-            }
-        }
-    }
-    let mut out = Vec::with_capacity(n);
-    for (idx, el) in els.iter().enumerate() {
-        if skip.get(idx).copied().unwrap_or(false) {
-            continue;
-        }
-        if let Some(path) = replace_path.get(idx).copied().flatten()
-            && let ElementKind::Shape(s) = &el.kind
-        {
-            let mut joined = (**el).clone();
-            joined.kind = ElementKind::Shape(Shape { path: path.clone(), ..s.clone() });
-            out.push(Arc::new(joined));
-        } else {
-            out.push(el.clone());
-        }
-    }
-    Cow::Owned(out)
+/// [`plan_element_joins`] with an explicit predicate for elements whose authored colour chain
+/// carries an alpha offset (so cancelled offsets inside nested groups still prevent fade-run
+/// grouping, matching timeline evaluation).
+pub fn plan_element_joins_with_offsets(
+    els: &[Arc<Element>],
+    eligible: impl Fn(&Element) -> bool,
+    alpha_offset: impl Fn(&Element) -> bool,
+) -> Vec<StrokeJoin> {
+    let fade_runs = crate::eval::merged_fade_runs(els, alpha_offset);
+    let records: Vec<Option<StrokeRecord<'_, Option<u32>>>> = els
+        .iter()
+        .enumerate()
+        .map(|(i, el)| element_record(el, eligible(el), fade_runs.get(i).copied().flatten()))
+        .collect();
+    plan_stroke_joins(&records, MAX_JOIN_EDGES).0
 }

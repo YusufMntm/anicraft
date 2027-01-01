@@ -9,6 +9,7 @@ use std::sync::Arc;
 fn item(path: Path, color: Rgba, joins: bool) -> DisplayItem {
     DisplayItem {
         joins,
+        space: Affine::IDENTITY,
         path: Arc::new(path),
         transform: Affine::IDENTITY,
         fill: Some(Paint::Solid(color)),

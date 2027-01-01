@@ -18,6 +18,7 @@ const MEAN_TARGET: f64 = 1.0;
 fn item(path: Path, fill: Paint) -> DisplayItem {
     DisplayItem {
         joins: false,
+        space: Affine::IDENTITY,
         path: Arc::new(path),
         transform: Affine::IDENTITY,
         fill: Some(fill),

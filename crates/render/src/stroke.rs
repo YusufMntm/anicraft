@@ -1028,6 +1028,7 @@ mod tests {
     fn drawn(path: &str, st: Stroke) -> Vec<f32> {
         let item = DisplayItem {
             joins: false,
+            space: Affine::IDENTITY,
             path: std::sync::Arc::new(Path::from_svg(path).unwrap()),
             transform: Affine::IDENTITY,
             fill: None,
@@ -1090,6 +1091,7 @@ mod tests {
             merge: true,
             // As `evaluate` marks consecutive shapes of one merged drawing.
             joins: true,
+            space: Affine::IDENTITY,
         }
     }
 

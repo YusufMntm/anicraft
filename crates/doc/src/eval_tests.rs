@@ -1564,3 +1564,82 @@ fn raw_stroke_join_leaves_a_corner_unjoined_when_its_blockers_are_too_big_to_ind
     assert_eq!(corner(dashes(2)), 1, "a small blocker leaves the corner joined");
     assert_eq!(corner(dashes(1_000)), 0, "a blocker past the grid budget leaves the corner unjoined");
 }
+
+#[test]
+fn raw_stroke_join_decides_in_layer_space_under_camera_and_symbol_scale() {
+    let with_camera = |gap: f32, zoom: f32| {
+        let mut d = Document::default();
+        let mut cam = crate::Camera::rest(&d.stage);
+        cam.zoom = zoom;
+        let mut cam_layer = Layer::new(LayerId(90), "Camera");
+        cam_layer.kind = LayerKind::Camera;
+        cam_layer.keyframe_mut(0).unwrap().elements = vec![Arc::new(cam.to_element(ElementId(900)))];
+        d.timeline_mut(0).layers.insert(0, Arc::new(cam_layer));
+        let art = Arc::make_mut(&mut d.timeline_mut(0).layers[1]);
+        art.keyframe_mut(0).unwrap().elements = vec![
+            Arc::new(raw_line_el(1, Vec2::new(20.0, 20.0), Vec2::new(100.0, 20.0), Rgba::BLACK, 10.0)),
+            Arc::new(raw_line_el(2, Vec2::new(100.0 + gap, 20.0), Vec2::new(100.0 + gap, 100.0), Rgba::BLACK, 10.0)),
+        ];
+        evaluate(&d, 0)
+    };
+    // 0.30 > SNAP (0.20): stays unjoined even under a 0.5x camera view (0.15 in stage space).
+    assert!(with_camera(0.30, 0.5).stroke_joins.is_empty(), "0.30 gap under 0.5x camera must stay unjoined");
+    // 0.15 <= SNAP (0.20): joins even under a 2x camera view (0.30 in stage space).
+    assert_eq!(with_camera(0.15, 2.0).stroke_joins.len(), 1, "0.15 gap under 2x camera must join");
+
+    let with_symbol = |gap: f32, scale: f32, extra_spur: bool, second_inst: bool| {
+        let mut d = Document::default();
+        let mut sym_layer = Layer::new(LayerId(51), "S");
+        let mut els = vec![
+            Arc::new(raw_line_el(1, Vec2::new(20.0, 20.0), Vec2::new(100.0, 20.0), Rgba::BLACK, 10.0)),
+            Arc::new(raw_line_el(2, Vec2::new(100.0 + gap, 20.0), Vec2::new(100.0 + gap, 100.0), Rgba::BLACK, 10.0)),
+        ];
+        if extra_spur {
+            els.push(Arc::new(raw_line_el(3, Vec2::new(100.0, 20.0), Vec2::new(180.0, 20.0), Rgba::new(1.0, 0.0, 0.0, 1.0), 10.0)));
+        }
+        sym_layer.keyframe_mut(0).unwrap().elements = els;
+        d.library.push(Arc::new(Symbol {
+            id: SymbolId(50),
+            name: "Corner".into(),
+            kind: SymbolKind::Graphic,
+            linkage: None,
+            scale_grid: None,
+            scale_grid_kept: None,
+            timeline: Timeline { layers: vec![Arc::new(sym_layer)] },
+        }));
+        let inst = |id: u64, sym: SymbolId, xf: Affine| {
+            Arc::new(Element {
+                id: ElementId(id),
+                name: String::new(),
+                transform: xf,
+                color: ColorEffect::default(),
+                kind: ElementKind::Symbol { symbol: sym, loop_mode: crate::LoopMode::Loop, first_frame: 0, blend: crate::BlendMode::Normal, filters: Vec::new(), events: Vec::new(), pivot: None },
+            })
+        };
+        let mut root_els = vec![inst(10, SymbolId(50), Affine::scale(scale, scale))];
+        if second_inst {
+            // A second symbol placed in a different space whose line ends on the exact stage point
+            // of the first instance's corner must not block the first instance's join.
+            let mut spur_layer = Layer::new(LayerId(61), "Spur");
+            spur_layer.keyframe_mut(0).unwrap().elements = vec![Arc::new(raw_line_el(4, Vec2::new(0.0, 0.0), Vec2::new(80.0, 0.0), Rgba::new(1.0, 0.0, 0.0, 1.0), 10.0))];
+            d.library.push(Arc::new(Symbol {
+                id: SymbolId(60),
+                name: "Spur".into(),
+                kind: SymbolKind::Graphic,
+                linkage: None,
+                scale_grid: None,
+                scale_grid_kept: None,
+                timeline: Timeline { layers: vec![Arc::new(spur_layer)] },
+            }));
+            root_els.push(inst(11, SymbolId(60), Affine::translate(100.0 * scale, 20.0 * scale)));
+        }
+        layer0(&mut d).keyframe_mut(0).unwrap().elements = root_els;
+        evaluate(&d, 0)
+    };
+    assert!(with_symbol(0.30, 0.5, false, false).stroke_joins.is_empty(), "0.30 gap in 0.5x symbol must stay unjoined");
+    assert_eq!(with_symbol(0.15, 2.0, false, false).stroke_joins.len(), 1, "0.15 gap in 2x symbol must join");
+    assert!(with_symbol(0.0, 2.0, true, false).stroke_joins.is_empty(), "3-way junction inside one layer still blocks under scale");
+    assert_eq!(with_symbol(0.15, 2.0, false, true).stroke_joins.len(), 1, "line in another instance's space must not block");
+    // Singular (non-invertible) instance transform joins nothing.
+    assert!(with_symbol(0.0, 0.0, false, false).stroke_joins.is_empty(), "singular space joins nothing");
+}

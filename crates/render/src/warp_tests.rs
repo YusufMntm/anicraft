@@ -27,6 +27,7 @@ fn bitmap_shape() -> Shape {
 fn item(shape: &Shape, transform: Affine, smooth: bool) -> DisplayItem {
     DisplayItem {
         joins: false,
+        space: Affine::IDENTITY,
         path: shape.path.clone(),
         transform,
         fill: shape.fill.clone(),

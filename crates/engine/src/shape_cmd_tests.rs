@@ -342,6 +342,33 @@ fn lines_to_fills_chains_raw_miter_corner_to_miter_tip() {
 }
 
 #[test]
+fn lines_to_fills_does_not_join_raw_lines_on_mask_layer() {
+    // Two opaque butt-capped miter lines meeting at a right angle at (200, 100) with width 20:
+    // unjoined (butt caps), the outer corner square [200, 210] x [90, 100] is uncovered (area 3900);
+    // joined (miter tip at (210, 90)), that square is filled (area 4000).
+    let outer_corner = Vec2::new(205.0, 95.0);
+    let convert = |object: bool, mask: bool| {
+        let mut s = blank(object);
+        if mask {
+            run(&mut s, "layer.set_properties", json!({"type": "mask", "mask": "alpha"}));
+        }
+        run(&mut s, "draw.line", json!({"x0": 100, "y0": 100, "x1": 200, "y1": 100, "stroke": "#000000", "stroke_width": 20, "cap": "none", "join": "miter", "miter": 10}));
+        run(&mut s, "draw.line", json!({"x0": 200, "y0": 100, "x1": 200, "y1": 200, "stroke": "#000000", "stroke_width": 20, "cap": "none", "join": "miter", "miter": 10}));
+        run(&mut s, "edit.select_all", json!({}));
+        let v = run(&mut s, "modify.lines_to_fills", json!({}));
+        assert_eq!(v["converted"].as_u64(), Some(2));
+        let covers_corner = shapes(&s).iter().any(|(_, sh, m)| sh.fill.is_some() && sh.path.contains(outer_corner, m, sh.fill_rule));
+        (covers_corner, fill_coverage(&s).area())
+    };
+    let (normal_covers, normal_area) = convert(false, false);
+    let (obj_covers, obj_area) = convert(true, false);
+    let (mask_covers, mask_area) = convert(false, true);
+    assert!(normal_covers && normal_area > obj_area + 50.0, "normal raw layer reaches the miter tip: normal={normal_area}, obj={obj_area}");
+    assert!(!obj_covers, "drawing objects stay butt-capped at the outer corner");
+    assert!(!mask_covers && (mask_area - obj_area).abs() < 1.0, "alpha mask layer must stay unjoined like drawing objects: mask={mask_area}, obj={obj_area}");
+}
+
+#[test]
 fn lines_to_fills_join_keeps_entire_chain_when_outline_is_empty() {
     // Two raw lines forming a corner whose stroke width is positive (so plan_element_joins
     // chains them) yet subnormal enough that `hw = width * scale * 0.5` underflows to 0 and

@@ -556,6 +556,7 @@ impl GpuRenderer {
         use anicraft_geom::{Affine, FillRule, Path};
         let item = |path: Path, fill: Paint| DisplayItem {
             joins: false,
+            space: Affine::IDENTITY,
             path: Arc::new(path),
             transform: Affine::IDENTITY,
             fill: Some(fill),
