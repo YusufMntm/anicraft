@@ -891,10 +891,6 @@ pub fn graphic_start(layer: &Layer, frame: u32, kf_start: u32, id: ElementId, sy
         }
     };
     let Some((mut at, want)) = layer.keyframes.get(i).and_then(|k| key(k, 0)) else { return kf_start };
-    // A single frame shows the same picture wherever its run began.
-    if want.0 == LoopMode::SingleFrame {
-        return kf_start;
-    }
     let mut start = layer.keyframes.get(i).map_or(kf_start, |k| k.start);
     while let Some(prev) = i.checked_sub(1).and_then(|p| layer.keyframes.get(p)) {
         if prev.end() != start {
